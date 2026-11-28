@@ -1,0 +1,3333 @@
+<!DOCTYPE html>
+<html lang="cs" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IMU Biofeedback – hodnocení posturální stability (M5StickC Plus2 / MPU6886)</title>
+<meta name="description" content="Webová biofeedback a analytická aplikace pro více IMU senzorů M5StickC Plus2 (MPU6886). Web Serial, simulátor, 6 skupin posturálních statistik, export CSV/JSON.">
+<!--
+  ============================================================================
+  IMU BIOFEEDBACK – aplikace pro více senzorů (multi-IMU)
+  ----------------------------------------------------------------------------
+  Diplomová práce: Hodnocení posturální stability pomocí inerciálních senzorů
+  M5StickC Plus2 (čip MPU6886).
+
+  JEDEN SOUBOR, ŽÁDNÁ EXTERNÍ KNIHOVNA
+  Úmyslně bez build kroku a bez CDN – aplikace musí být spustitelná offline
+  z disku a musí zůstat reprodukovatelná i za několik let.
+
+  ARCHITEKTURA (stejné oddíly jako JavaScript níže)
+    1. Zdroj dat     : SerialLink (Web Serial API) | Simulator (2 virtuální
+                       senzory). Oba produkují TEXT VE STEJNÉM PROTOCOLU jako
+                       firmware, aby PARSOVÁNÍ PROBÍHALO JEDNOU STEJNOU CESTOU
+                       (ingestLine) – simulátor tak testuje i parser.
+    2. Parser        : ingestLine() – CSV řádek -> vzorek; řádek '#…' = metadata.
+    3. Mapování os   : toBody() – kanály roll/pitch -> ML/AP podle způsobu
+                       uchycení, volitelné prohození os a překlopení znamének.
+    4. Kalibrace     : nulový střed (průměr z kalibračního okna) všech
+                       připojených senzorů najednou.
+    5. Statistiky    : computeStats() – jeden průchod O(N), 6 skupin metrik.
+    6. Vykreslování  : terč (canvas), dva pruhy grafů (canvas), tabulky (DOM).
+    7. Export        : surová CSV data, souhrn statistik CSV / JSON.
+
+  PROTOTYP PROTOCOLU (shodný s firmware/imu_stream.ino)
+    datový řádek : timestamp_ms,roll,pitch,ax,ay,az,gx,gy,gz
+    metadata     : #INFO,…   #ZERO,…   #STATE,…   #HELP,…   #BIAS,…   #ERR,…
+    jednotky    : ms, deg, deg, g, g, g, deg/s, deg/s, deg/s
+
+  BARVY
+    Paleta je platná instance dovednosti datoviz (kategorické sloty 1–8,
+    pro světlý i tmavý režim, krok po kroku validována). Pro terč – tedy
+    scatter – je povoleny maximálně 3 kategoriální série, protože od čtvrtého
+    slotu (žlutá vedle oranžové) přestává platit test všech dvojic. Aplikace
+    to respektuje: nad 3 senzory zobrazuje varování a spoléhá na druhé
+    kódování (tvar značky + přímý popisek + tabulku), nikoli jen na barvu.
+
+  TEST
+    Stiskni "Test" nebo přidej ?selftest=1 – aplikace spustí simulátor se
+    stálým seedem, nechá naběhnout vzorky a sama si spočítá statistiky.
+    Výsledky jsou v console (a v okně). Slouží i pro headless ověření:
+      chrome --headless=new --enable-logging=stderr --virtual-time-budget=20000 \
+             --dump-dom "index.html?selftest=1"
+  ============================================================================
+-->
+<style>
+/* ==========================================================================
+   1) DESIGN TOKENS
+   Paleta: validovaná instance (categorical 8 slotů, sequential blue,
+   diverging blue<->red, status good/warning/serious/critical).
+   Tmavý režim NENÍ automaticky invertovaný – je to vlastní, samostatně
+   validovaná volba týchž odstínů (sloupec „Dark“).
+   ========================================================================== */
+:root {
+  color-scheme: light;
+
+  --surface-1:      #fcfcfb;   /* plocha grafu */
+  --surface-page:   #f9f9f7;   /* plocha stránky */
+  --surface-sunken: #f1f1ee;
+  --text-primary:   #0b0b0b;
+  --text-secondary: #52514e;
+  --text-muted:     #898781;
+  --grid:           #e1e0d9;   /* mřížka – vlasová linka */
+  --axis:           #c3c2b7;
+  --border:         rgba(11,11,11,.10);
+
+  --series-1: #2a78d6;  /* blue    */
+  --series-2: #eb6834;  /* orange  */
+  --series-3: #1baf7a;  /* aqua    */
+  --series-4: #eda100;  /* yellow  */
+  --series-5: #e87ba4;  /* magenta */
+  --series-6: #008300;  /* green   */
+  --series-7: #6250d6;  /* violet  */
+  --series-8: #e34948;  /* red     */
+
+  --status-good:     #0ca30c;
+  --status-warning:  #fab219;
+  --status-serious:  #ec835a;
+  --status-critical: #d03b3b;
+
+  --div-left:  #2a78d6;   /* diverging: levý pól  */
+  --div-right: #e34948;   /* diverging: pravý pól */
+  --div-mid:   #f0efec;   /* diverging: neutrální střed */
+
+  --label-on-fill: #ffffff;
+  --radius: 10px;
+  --gap: 14px;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+/* Dark volby – deské odstíny, krok pro tmavou plochu. */
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --surface-1:      #1a1a19;
+    --surface-page:   #0d0d0d;
+    --surface-sunken: #141413;
+    --text-primary:   #f0efec;
+    --text-secondary: #c3c2b7;
+    --text-muted:     #898781;
+    --grid:           #2c2c2a;
+    --axis:           #383835;
+    --border:         rgba(255,255,255,.10);
+
+    --series-1: #3987e5;
+    --series-2: #d95926;
+    --series-3: #199e70;
+    --series-4: #c98500;
+    --series-5: #d55181;
+    --series-6: #008300;
+    --series-7: #9085e9;
+    --series-8: #e66767;
+
+    --div-mid: #383835;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-1:      #1a1a19;
+  --surface-page:   #0d0d0d;
+  --surface-sunken: #141413;
+  --text-primary:   #f0efec;
+  --text-secondary: #c3c2b7;
+  --text-muted:     #898781;
+  --grid:           #2c2c2a;
+  --axis:           #383835;
+  --border:         rgba(255,255,255,.10);
+
+  --series-1: #3987e5;
+  --series-2: #d95926;
+  --series-3: #199e70;
+  --series-4: #c98500;
+  --series-5: #d55181;
+  --series-6: #008300;
+  --series-7: #9085e9;
+  --series-8: #e66767;
+
+  --div-mid: #383835;
+}
+
+/* Tvarové kódování – druhá kódování mimo barvu (CVD, tisk). */
+:root { --marker-shapes: 8; }
+
+/* ==========================================================================
+   2) ZAKLAD LAYOUTY
+   ========================================================================== */
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; padding: 0 0 40px;
+  font-family: var(--font);
+  font-size: 15px; line-height: 1.45;
+  color: var(--text-primary);
+  background: var(--surface-page);
+}
+h1 { font-size: 19px; margin: 0; letter-spacing: -.01em; }
+h2 { font-size: 13px; margin: 0 0 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--text-secondary); }
+h3 { font-size: 13px; margin: 14px 0 6px; color: var(--text-secondary); }
+p { margin: 0 0 8px; }
+a { color: var(--series-1); }
+code, .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+
+.skip {
+  position: absolute; left: -9999px; top: 0; z-index: 50;
+  background: var(--surface-1); color: var(--text-primary);
+  padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px;
+}
+.skip:focus { left: 8px; }
+
+.topbar {
+  position: sticky; top: 0; z-index: 20;
+  display: flex; align-items: center; justify-content: space-between; gap: var(--gap);
+  flex-wrap: wrap;
+  padding: 10px 16px; margin-bottom: var(--gap);
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border);
+}
+.topbar .sub { font-size: 12px; color: var(--text-muted); margin: 2px 0 0; }
+.topbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.layout {
+  display: grid; gap: var(--gap);
+  grid-template-columns: minmax(290px, 340px) minmax(0, 1fr);
+  align-items: start;
+  padding: 0 16px;
+  max-width: 1560px; margin: 0 auto;
+}
+@media (max-width: 1040px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+
+.panel {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px;
+  margin-bottom: var(--gap);
+}
+.col-side { position: sticky; top: 74px; }
+@media (max-width: 1040px) { .col-side { position: static; } }
+
+/* ==========================================================================
+   3) PRVKY
+   ========================================================================== */
+.btn {
+  font: inherit; font-size: 13px; font-weight: 600;
+  padding: 7px 12px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--border);
+  background: var(--surface-1); color: var(--text-primary);
+  transition: background .12s ease;
+}
+.btn:hover:not(:disabled) { background: var(--surface-sunken); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn.primary { background: var(--series-1); border-color: transparent; color: var(--label-on-fill); }
+.btn.primary:hover:not(:disabled) { background: var(--series-1); filter: brightness(1.08); }
+.btn.danger { color: var(--status-critical); }
+.btn:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--series-1); outline-offset: 2px;
+}
+
+.chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  border: 1px solid var(--border); background: var(--surface-sunken); color: var(--text-secondary);
+}
+.chip.mono { font-variant-numeric: tabular-nums; }
+.chip.state-run  { color: var(--status-good); }
+.chip.state-stop { color: var(--text-muted); }
+.chip::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.chip.state-stop::before { background: var(--text-muted); }
+
+label { font-size: 12px; color: var(--text-secondary); }
+.field { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 9px; }
+.field > label { flex: 1 1 auto; }
+.field input[type="number"] { width: 76px; }
+.field select { max-width: 150px; }
+input[type="number"], input[type="text"], select {
+  font: inherit; font-size: 13px; padding: 5px 7px;
+  border: 1px solid var(--border); border-radius: 7px;
+  background: var(--surface-1); color: var(--text-primary);
+}
+input[type="range"] { width: 130px; accent-color: var(--series-1); }
+input[type="checkbox"] { width: 15px; height: 15px; accent-color: var(--series-1); }
+.row { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+.row.tight { gap: 5px; }
+.hint { font-size: 11.5px; color: var(--text-muted); }
+
+/* Karty senzoru = filtr + legenda + tabulka živých hodnot v jednom. */
+.sensor-card {
+  border: 1px solid var(--border); border-left: 4px solid var(--sc, var(--border));
+  border-radius: 9px; padding: 9px 10px; margin-bottom: 8px; background: var(--surface-1);
+}
+.sensor-card[data-off="1"] { opacity: .55; }
+.sc-head { display: flex; align-items: center; gap: 8px; }
+.sc-swatch { width: 12px; height: 12px; border-radius: 3px; background: var(--sc); flex: 0 0 auto; }
+.sc-title { font-weight: 700; font-size: 13px; flex: 1 1 auto; }
+.sc-del { border: 0; background: none; color: var(--text-muted); cursor: pointer; font-size: 15px; line-height: 1; padding: 2px 4px; }
+.sc-del:hover { color: var(--status-critical); }
+.sc-body { margin-top: 7px; display: grid; gap: 5px; }
+.sc-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.sc-vals { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 7px; }
+.mini {
+  font-variant-numeric: tabular-nums; font-size: 11.5px;
+  padding: 2px 6px; border-radius: 6px; background: var(--surface-sunken); color: var(--text-secondary);
+}
+.mini b { color: var(--text-primary); font-weight: 600; }
+.sc-map { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: var(--text-muted); }
+.sc-meta { font-size: 11px; color: var(--text-muted); }
+
+.advisory {
+  border: 1px solid var(--border); border-left: 4px solid var(--status-warning);
+  background: var(--surface-sunken); border-radius: 9px;
+  padding: 8px 10px; font-size: 12px; color: var(--text-secondary); margin-top: 4px;
+}
+.advisory[hidden] { display: none; }
+
+/* Terč */
+.viz-split { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr) minmax(210px, 260px); }
+@media (max-width: 780px) { .viz-split { grid-template-columns: minmax(0, 1fr); } }
+.canvas-wrap { position: relative; width: 100%; }
+#target { width: 100%; aspect-ratio: 1 / 1; max-height: 520px; display: block; }
+.legend-title { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+.legend-title .hint { font-variant-numeric: tabular-nums; }
+
+/* Ukazatel laterální symetrie (diverging: levý pól modř, pravý červená, střed šedý). */
+.sym { margin-top: 4px; }
+.sym-scale { position: relative; height: 20px; border-radius: 6px; overflow: hidden;
+  background: linear-gradient(to right, var(--div-left), var(--div-mid) 50%, var(--div-right)); opacity: .85; }
+.sym-center { position: absolute; left: 50%; top: -2px; bottom: -2px; width: 2px; background: var(--surface-1); }
+.sym-marker { position: absolute; top: -3px; bottom: -3px; width: 4px; border-radius: 2px;
+  background: var(--text-primary); box-shadow: 0 0 0 2px var(--surface-1); transform: translateX(-2px); }
+.sym-labels { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted); margin-top: 3px; }
+.sym-verdict { margin-top: 8px; font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 7px; }
+.sym-verdict .ico { font-size: 12px; }
+
+/* Grafy */
+.chart-block { margin-bottom: 16px; }
+.chart-block:last-child { margin-bottom: 0; }
+.chart-wrap { position: relative; width: 100%; }
+.chart-wrap canvas { width: 100%; height: 170px; display: block; }
+
+/* Tooltip */
+.tip {
+  position: absolute; z-index: 30; pointer-events: none; opacity: 0;
+  transition: opacity .1s ease;
+  background: var(--surface-1); color: var(--text-primary);
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 6px 8px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.14);
+  max-width: 260px;
+}
+.tip.on { opacity: 1; }
+.tip .tip-h { font-weight: 700; font-variant-numeric: tabular-nums; margin-bottom: 3px; }
+.tip .tip-r { display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.tip .tip-sw { width: 9px; height: 9px; border-radius: 2px; flex: 0 0 auto; }
+
+/* Statistiky */
+.group-toggles { display: flex; flex-wrap: wrap; gap: 6px 14px; padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
+.group-toggles label { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-primary); cursor: pointer; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+thead th {
+  text-align: right; font-weight: 700; color: var(--text-secondary);
+  padding: 6px 8px; border-bottom: 1px solid var(--axis); white-space: nowrap;
+  position: sticky; top: 0; background: var(--surface-1); z-index: 1;
+}
+thead th:first-child { text-align: left; }
+tbody th { text-align: left; font-weight: 500; padding: 4px 8px; color: var(--text-primary); }
+tbody td { text-align: right; padding: 4px 8px; }
+tbody tr.group-head th {
+  background: var(--surface-sunken); font-weight: 700; color: var(--text-secondary);
+  font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; padding: 6px 8px;
+}
+tbody tr:nth-child(even) td, tbody tr:nth-child(even) th { background: rgba(128,128,128,.045); }
+td.mean, th.mean { border-left: 1px solid var(--border); font-weight: 700; }
+.num-live { color: var(--series-1); }
+.table-scroll { overflow: auto; max-height: 560px; }
+.tag { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--border); }
+.tag.good { color: var(--status-good); }
+.tag.warn { color: var(--status-serious); }
+
+.empty {
+  border: 1px dashed var(--axis); border-radius: 9px; padding: 16px;
+  color: var(--text-muted); font-size: 13px; text-align: center;
+}
+
+/* Toast */
+#toast {
+  position: fixed; right: 16px; bottom: 16px; z-index: 40;
+  display: grid; gap: 8px; max-width: min(420px, calc(100vw - 32px));
+}
+.toast-item {
+  background: var(--surface-1); border: 1px solid var(--border);
+  border-left: 4px solid var(--series-1); border-radius: 9px;
+  padding: 9px 11px; font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,.14);
+}
+.toast-item.err { border-left-color: var(--status-critical); }
+.toast-item.ok  { border-left-color: var(--status-good); }
+
+@media print {
+  .col-side, .topbar-right, .group-toggles, #toast { display: none !important; }
+  body { background: #fff; }
+  .panel { break-inside: avoid; border-color: #bbb; }
+  .layout { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Přejít na obsah</a>
+
+<header class="topbar">
+  <div>
+    <h1>IMU Biofeedback</h1>
+    <p class="sub">Hodnocení posturální stability · M5StickC Plus2 (MPU6886) · 50 Hz · komplementární filtr α = 0,96</p>
+  </div>
+  <div class="topbar-right">
+    <span class="chip state-stop" id="recState">Záznam zastaven</span>
+    <span class="chip mono" id="clock">0,0 s</span>
+    <span class="chip mono" id="rateChip">— Hz</span>
+    <button class="btn" id="btnTheme" type="button" title="Přepnout světlé / tmavé téma">Téma: auto</button>
+    <button class="btn" id="btnTest" type="button" title="Spustí simulátor a ověří výpočet statistik">Test</button>
+  </div>
+</header>
+
+<main class="layout" id="main">
+  <!-- ============================= BOČNÍ PANEL ============================= -->
+  <aside class="col-side">
+    <section class="panel" aria-labelledby="h-dev">
+      <h2 id="h-dev">1 · Zdroje dat</h2>
+      <div class="row">
+        <button class="btn primary" id="btnConnect" type="button">Připojit senzor</button>
+        <button class="btn" id="btnSim" type="button" aria-pressed="false">Spustit simulátor</button>
+      </div>
+      <p class="hint" style="margin-top:8px">
+        „Připojit senzor“ postupně otevře jednotlivé porty (Web Serial API).
+        Simulátor vytvoří 2 virtuální senzory – bederní s mírnou preferencí
+        pravé strany a referenční symetrický.
+      </p>
+      <p class="hint" id="serialSupport" hidden>
+        <b>Tento prohlížeč nepodporuje Web Serial API.</b> Připojení hardwaru
+        vyžaduje Chrome nebo Edge. Simulátor funguje i tak.
+      </p>
+      <div class="row" style="margin-top:10px">
+        <button class="btn" id="btnDisconnect" type="button">Odpojit vše</button>
+        <button class="btn danger" id="btnClear" type="button">Vymazat data</button>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="h-cal">
+      <h2 id="h-cal">2 · Kalibrace nulového středu</h2>
+      <div class="row">
+        <button class="btn primary" id="btnCalib" type="button">Kalibrovat vše (0,0)</button>
+        <button class="btn" id="btnCalibReset" type="button">Vymazat offsety</button>
+      </div>
+      <div class="field" style="margin-top:10px">
+        <label for="calibMs">Délka kalibračního okna</label>
+        <input type="number" id="calibMs" min="200" max="10000" step="100" value="1000">
+      </div>
+      <p class="hint">
+        Senzor zůstane v klidu. Pro každý připojený senzor se spočítá průměr z
+        okna a uloží jako offset; výchylky se pak udávají relativně k této
+        poloze. Na firmwaru nezávislé – funguje i pro simulátor.
+      </p>
+      <p class="hint" id="calibStatus">Zatím bez kalibrace (offset = 0).</p>
+    </section>
+
+    <section class="panel" aria-labelledby="h-rec">
+      <h2 id="h-rec">3 · Záznam</h2>
+      <div class="row">
+        <button class="btn primary" id="btnRecord" type="button">Spustit záznam</button>
+      </div>
+      <p class="hint" style="margin-top:8px">
+        Živé hodnoty a terč běží pořád; do statistik a do exportu se ale
+        zařazují pouze vzorky pořízené během záznamu.
+      </p>
+      <p class="hint" id="sampleCount">Vzorky: 0</p>
+    </section>
+
+    <section class="panel" aria-labelledby="h-cfg">
+      <h2 id="h-cfg">4 · Nastavení vyhodnocování</h2>
+      <div class="field">
+        <label for="radius">Cílový poloměr (°)</label>
+        <input type="number" id="radius" min="0.5" max="30" step="0.5" value="4">
+      </div>
+      <div class="field">
+        <label for="symThr">Práh symetrie (± %)</label>
+        <input type="number" id="symThr" min="0" max="50" step="1" value="5">
+      </div>
+      <div class="field">
+        <label for="deadband">Mrtvé pásmo ML (°)</label>
+        <input type="number" id="deadband" min="0" max="2" step="0.05" value="0.1">
+      </div>
+      <div class="field">
+        <label for="smoothMs">Vyhlazení rychlosti (ms)</label>
+        <input type="number" id="smoothMs" min="0" max="500" step="10" value="100">
+      </div>
+      <div class="field">
+        <label for="trailSec">Délka stopy (s)</label>
+        <input type="number" id="trailSec" min="0" max="120" step="1" value="6">
+      </div>
+      <div class="field">
+        <label for="chartWin">Okno grafů (s)</label>
+        <select id="chartWin">
+          <option value="10">10</option>
+          <option value="30" selected>30</option>
+          <option value="60">60</option>
+          <option value="180">180</option>
+          <option value="0">celý záznam</option>
+        </select>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <label><input type="checkbox" id="trailOn" checked> zobrazovat stopu pohybu</label>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="h-exp">
+      <h2 id="h-exp">5 · Export</h2>
+      <div class="row">
+        <button class="btn" id="btnExpRaw" type="button">Surová data (CSV)</button>
+        <button class="btn" id="btnExpSumCsv" type="button">Statistiky (CSV)</button>
+        <button class="btn" id="btnExpSumJson" type="button">Statistiky (JSON)</button>
+      </div>
+      <p class="hint" style="margin-top:8px">
+        Surová CSV obsahuje všechny připojené senzory v jednom souboru
+        (oddělovač čárka, desetinná tečka, kódování UTF-8). Statistiky se
+        exportují jen pro zaškrtnuté skupiny.
+      </p>
+    </section>
+  </aside>
+
+  <!-- =============================== HLAVNÍ =============================== -->
+  <div>
+    <!-- Filtr / legenda – platí pro terč, grafy i statistiky -->
+    <section class="panel" aria-labelledby="h-sensors">
+      <div class="legend-title">
+        <h2 id="h-sensors" style="margin:0">Senzory – zobrazení a uchycení</h2>
+        <span class="hint" id="activeInfo">0 aktivních</span>
+      </div>
+      <div id="sensorList"></div>
+      <p class="hint" id="noSensors">
+        Zatím žádný senzor. Připoj M5StickC Plus2 přes USB, nebo spusť simulátor.
+      </p>
+      <div class="advisory" id="advisoryMany" hidden>
+        <b>Nad 3 vykreslované senzory:</b> paleta je pro scatter (terč)
+        platná jen pro první 3 kategorie – od čtvrté už dvojice barev
+        nesplňují test rozlišitelnosti. Aplikace proto spoléhá i na tvar
+        značky, přímý popisek a tabulku. Pro jistá měření omez počet
+        současně zobrazených senzorů na 3.
+      </div>
+      <div class="advisory" id="guardMsg" hidden>
+        Alespoň jeden senzor musí zůstat aktivní – poslední nejde odškrtnout.
+      </div>
+    </section>
+
+    <!-- Terč -->
+    <section class="panel" aria-labelledby="h-target">
+      <div class="legend-title">
+        <h2 id="h-target" style="margin:0">2D terč výchylky</h2>
+        <span class="hint" id="targetScaleInfo">—</span>
+      </div>
+      <div class="viz-split">
+        <div class="canvas-wrap">
+          <canvas id="target" role="img"
+                  aria-label="Terč: poloha těžiště ve smyslu mediolaterálním a anteroposteriorním"></canvas>
+          <div class="tip" id="tipTarget"></div>
+        </div>
+        <div>
+          <h3 style="margin-top:0">Živá hodnota</h3>
+          <div id="liveBox"></div>
+          <h3>Laterální preference</h3>
+          <div class="sym">
+            <div class="sym-scale" aria-hidden="true">
+              <div class="sym-center"></div>
+              <div class="sym-marker" id="symMarker" style="left:50%"></div>
+            </div>
+            <div class="sym-labels"><span>◀ VLEVO</span><span>0</span><span>V PRAVO ▶</span></div>
+            <div class="sym-verdict" id="symVerdict">—</div>
+            <p class="hint" id="symDetail">Klesne-li poměr stran pod práh symetrie, postoj se vyhodnotí jako symetrický.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Grafy -->
+    <section class="panel" aria-labelledby="h-charts">
+      <h2 id="h-charts">Vývoj v čase</h2>
+      <div class="chart-block">
+        <div class="legend-title">
+          <b style="font-size:13px">Radiální výchylka</b>
+          <span class="hint">° od nulového středu · přerušovaná čára = cílový poloměr</span>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chartR" role="img" aria-label="Radiální výchylka v čase pro aktivní senzory"></canvas>
+          <div class="tip" id="tipR"></div>
+        </div>
+      </div>
+      <div class="chart-block">
+        <div class="legend-title">
+          <b style="font-size:13px">Laterální výchylka (ML)</b>
+          <span class="hint">kladná hodnota = strana „vpravo“ podle nastaveného mapování</span>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="chartML" role="img" aria-label="Laterální výchylka ML v čase pro aktivní senzory"></canvas>
+          <div class="tip" id="tipML"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Statistiky -->
+    <section class="panel" aria-labelledby="h-stats">
+      <div class="legend-title">
+        <h2 id="h-stats" style="margin:0">Statistiky</h2>
+        <span class="hint" id="statsInfo">—</span>
+      </div>
+      <div class="group-toggles" id="groupToggles"></div>
+      <div class="table-scroll">
+        <table id="statsTable">
+          <thead><tr id="statsHead"><th>Ukazatel</th></tr></thead>
+          <tbody id="statsBody"></tbody>
+        </table>
+      </div>
+      <p class="hint" id="statsNote" hidden>Žádná skupina statistik není zapnutá – zaškrtni
+        alespoň jednu nad tabulkou.</p>
+    </section>
+  </div>
+</main>
+
+<div id="toast" aria-live="polite" aria-atomic="false"></div>
+
+<script>
+'use strict';
+(function () {
+
+/* ==========================================================================
+   ODDÍL 1 — KONSTANTY A KONFIGURACE
+   ========================================================================== */
+
+/** Počet datových sloupců protokolu (timestamp,roll,pitch,ax,ay,az,gx,gy,gz). */
+const PROTOCOL_COLUMNS = 9;
+
+/** Nejvýše osm senzorů = osm validovaných kategoričtích barev. Devátá barva
+ *  by už musela vygenerovaná – to paleta zakazuje. */
+const MAX_SENSORS = 8;
+
+/** Tvar značky podle slotu – druhá kodifikace vedle barvy (CVD, tisk). */
+const MARKER_SHAPES = ['circle', 'square', 'triangle', 'diamond',
+                       'triangleDown', 'cross', 'hexagon', 'star'];
+
+/**
+ * Výchozí mapování kanálů firmware na anatomické osy podle způsobu uchycení.
+ *
+ * Firmware sám o sobě hlásí dvě složky náklonu:
+ *   roll  = rotace kolem té osy senzoru, která leží vodorovně a je první
+ *           v pořadí (osa X při vodorovném, resp. svislém uchycení s Y svisle)
+ *   pitch = rotace kolem druhé vodorovné osy
+ * Která anatomická osa je která a v jakém znaménku, to fyzikálně závisí
+ * na tom, jak senzor na tělo připneš (zrcadlově vlevo/vpravo, displejem
+ * dovnitř/ven). Přednastavení tedy dávají rozumný výchozí stav, který
+ * lze doladit prohozením a překlopením – platné mapování je vždy vypsáno
+ * u karty příslušného senzoru.
+ */
+const MOUNT_PRESETS = {
+  vertical:   { swapAxes: false, invertML: false, invertAP: true  },
+  horizontal: { swapAxes: false, invertML: false, invertAP: false }
+};
+const MOUNT_LABELS = { vertical: 'Svisle na těle', horizontal: 'Vodorovně' };
+
+/** Výchozí hodnoty nastavení (při restartu stránky). */
+const DEFAULTS = {
+  targetRadius: 4,       // °
+  symThreshold: 5,       // procentní body rozdílu L/R
+  mlDeadband: 0.1,       // ° – pásmo kolem nuly, které se nepočítá ani vlevo, ani vpravo
+  smoothMs: 100,         // ms – vyhlazení polohy před derivací (špičková rychlost, jerk)
+  trailSeconds: 6,       // s
+  chartWindow: 30,       // s
+  trailOn: true
+};
+
+/** Maximální počet vzorků na jeden senzor (50 Hz ⇒ ~66 minut). */
+const MAX_SAMPLES = 200000;
+
+/** Mez, nad kterou je mezivzorková mezera považována za výpadek (s). */
+const GAP_SECONDS = 0.25;
+
+/** Chí-kvadrát rozdělení: kvantil χ² pro 2 stupně volnosti při 95 % spolehlivosti. */
+const CHI2_2DOF_95 = 5.991;
+
+/** Seed simulátoru – neměnit, reprodukovatelnost testu. */
+const SIM_SEED = 20260428;
+
+/**
+ * Registr metrik. Skupiny odpovídají šesti skupinám v README; zaškrtnutí
+ * skupiny řídí zobrazení v tabulce i výstup exportu.
+ */
+const STAT_GROUPS = [
+  {
+    id: 'g1', title: '1 · Velikost výchylky', metrics: [
+      { key: 'curML',      label: 'Aktuální výchylka ML',            unit: '°',    dec: 2, live: true },
+      { key: 'curAP',      label: 'Aktuální výchylka AP',            unit: '°',    dec: 2, live: true },
+      { key: 'curR',       label: 'Aktuální radiální výchylka',      unit: '°',    dec: 2, live: true },
+      { key: 'rmsTotal',   label: 'RMS výchylky (celková)',           unit: '°',    dec: 3 },
+      { key: 'rmsML',      label: 'RMS výchylky ML',                 unit: '°',    dec: 3 },
+      { key: 'rmsAP',      label: 'RMS výchylky AP',                 unit: '°',    dec: 3 },
+      { key: 'meanRadius', label: 'Průměrná radiální výchylka',      unit: '°',    dec: 3 }
+    ]
+  },
+  {
+    id: 'g2', title: '2 · Rychlost výchylky', metrics: [
+      { key: 'meanSpeed',   label: 'Střední rychlost výchylky',      unit: '°/s',  dec: 3 },
+      { key: 'meanSpeedML', label: 'Střední rychlost výchylky ML',   unit: '°/s',  dec: 3 },
+      { key: 'meanSpeedAP', label: 'Střední rychlost výchylky AP',   unit: '°/s',  dec: 3 },
+      { key: 'peakSpeed',   label: 'Maximální špičková rychlost',    unit: '°/s',  dec: 2 }
+    ]
+  },
+  {
+    id: 'g3', title: '3 · Doba udržení požadované polohy', metrics: [
+      { key: 'timeInPct',   label: 'Relativní čas v cílové zóně',    unit: '%',    dec: 1 },
+      { key: 'timeInAbs',   label: 'Absolutní čas v zóně',           unit: 's',    dec: 2 },
+      { key: 'longestRun',  label: 'Nejdelší nepřerušený interval',  unit: 's',    dec: 2 }
+    ]
+  },
+  {
+    id: 'g4', title: '4 · Rozsah pohybu (RoM)', metrics: [
+      { key: 'p2pML',  label: 'Peak-to-Peak ML',      unit: '°', dec: 2 },
+      { key: 'p2pAP',  label: 'Peak-to-Peak AP',      unit: '°', dec: 2 },
+      { key: 'path',   label: 'Celková uražená dráha', unit: '°', dec: 1 }
+    ]
+  },
+  {
+    id: 'g5', title: '5 · Stabilita pohybu', metrics: [
+      { key: 'area95',    label: 'Plocha 95% konfidenční elipsy',       unit: 'deg²', dec: 2 },
+      { key: 'semiMajor', label: 'Velká poloosa elipsy',               unit: '°',    dec: 3 },
+      { key: 'semiMinor', label: 'Malá poloosa elipsy',                unit: '°',    dec: 3 },
+      { key: 'jerkRms',   label: 'Index plynulosti pohybu (Jerk RMS)', unit: '°/s³', dec: 1 }
+    ]
+  },
+  {
+    id: 'g6', title: '6 · Laterální preference („stojná“ polovina těla)', metrics: [
+      { key: 'pctLeft',  label: 'Čas vlevo',           unit: '%', dec: 1 },
+      { key: 'pctRight', label: 'Čas vpravo',          unit: '%', dec: 1 },
+      { key: 'meanML',   label: 'Průměrný ML posun',   unit: '°', dec: 3 },
+      { key: 'side',     label: 'Vyhodnocení strany',  unit: '',  dec: null, text: true }
+    ]
+  }
+];
+
+/** Plochý seznam všech metrik podle klíče. */
+const METRICS = {};
+STAT_GROUPS.forEach(function (g) {
+  g.metrics.forEach(function (m) { m.group = g.id; m.groupTitle = g.title; METRICS[m.key] = m; });
+});
+
+/* ==========================================================================
+   ODDÍL 2 — UTILITÁŘE
+   ========================================================================== */
+
+const $ = function (id) { return document.getElementById(id); };
+
+function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/** Formát čísla; prázdný výstup pro nedefinované hodnoty. */
+function fmt(v, dec) {
+  if (v === null || v === undefined || typeof v !== 'number' || !isFinite(v)) { return '—'; }
+  return v.toFixed(dec === undefined ? 2 : dec);
+}
+
+function fmtInt(v) {
+  if (!isFinite(v)) { return '—'; }
+  return Math.round(v).toLocaleString('cs-CZ');
+}
+
+/** Čas mm:ss,1. */
+function fmtClock(sec) {
+  if (!isFinite(sec) || sec < 0) { sec = 0; }
+  const m = Math.floor(sec / 60);
+  const s = sec - m * 60;
+  return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+}
+
+function meanOf(list) {
+  let n = 0, s = 0;
+  for (let i = 0; i < list.length; i++) {
+    const v = list[i];
+    if (typeof v === 'number' && isFinite(v)) { s += v; n++; }
+  }
+  return n ? s / n : NaN;
+}
+
+/** Načtení barvy z CSS – grafy tak berou light/dark paletu ze stejného zdroje jako UI. */
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+/** Krok mřížky z množiny {1,2,5}·10^n. */
+function niceStep(raw) {
+  if (!(raw > 0)) { return 1; }
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const n = raw / p;
+  const m = n <= 1 ? 1 : (n <= 2 ? 2 : (n <= 5 ? 5 : 10));
+  return m * p;
+}
+
+/** Deterministický generátor náhodných čísel (mulberry32). */
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), 1 | t);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Gaussovské náhodné číslo z rovnoměrného generátoru (Box–Muller). */
+function gauss(rand) {
+  let u = 0, v = 0;
+  while (u === 0) { u = rand(); }
+  while (v === 0) { v = rand(); }
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
+/** Stažení textu jako souboru. */
+function download(filename, text, mime) {
+  const blob = new Blob([text], { type: (mime || 'text/plain') + ';charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(function () { URL.revokeObjectURL(url); }, 500);
+}
+
+/** Štítek souboru: imu-export_2026-11-28_14-32-08.csv */
+function fileStamp() {
+  const d = new Date();
+  const p = function (n) { return (n < 10 ? '0' : '') + n; };
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
+         '_' + p(d.getHours()) + '-' + p(d.getMinutes()) + '-' + p(d.getSeconds());
+}
+
+/** Toast hláška (status region pro čtečky). */
+function toast(message, kind) {
+  const box = $('toast');
+  const el = document.createElement('div');
+  el.className = 'toast-item' + (kind ? ' ' + kind : '');
+  el.textContent = message;
+  box.appendChild(el);
+  setTimeout(function () {
+    el.style.transition = 'opacity .3s ease';
+    el.style.opacity = '0';
+    setTimeout(function () { if (el.parentNode) { el.parentNode.removeChild(el); } }, 320);
+  }, 4200);
+}
+
+/* ==========================================================================
+   ODDÍL 3 — ÚLOŽIŠTĚ VZORKŮ
+   Růstoucí typovaná pole. Data jsou kolona po koloně, aby průchod
+   statistikami chodil po spojitých blocích paměti.
+   ========================================================================== */
+
+function SampleStore(capacity) {
+  this.cap = capacity || 4096;
+  this.n = 0;
+  this.overflowWarned = false;
+  this.alloc(this.cap);
+}
+
+SampleStore.prototype.alloc = function (cap) {
+  this.t     = new Float64Array(cap);   // čas záznamu [ms] (hodiny aplikace)
+  this.tdev  = new Float64Array(cap);   // timestamp_ms z přístroje
+  this.ml    = new Float32Array(cap);
+  this.ap    = new Float32Array(cap);
+  this.roll  = new Float32Array(cap);
+  this.pitch = new Float32Array(cap);
+  this.ax = new Float32Array(cap); this.ay = new Float32Array(cap); this.az = new Float32Array(cap);
+  this.gx = new Float32Array(cap); this.gy = new Float32Array(cap); this.gz = new Float32Array(cap);
+};
+
+SampleStore.prototype._grow = function () {
+  const next = Math.min(this.cap * 2, MAX_SAMPLES);
+  if (next <= this.cap) { return false; }
+  const copy = function (src, type) {
+    const dst = new type(next);
+    dst.set(src);
+    return dst;
+  };
+  this.t     = copy(this.t, Float64Array);
+  this.tdev  = copy(this.tdev, Float64Array);
+  this.ml    = copy(this.ml, Float32Array);
+  this.ap    = copy(this.ap, Float32Array);
+  this.roll  = copy(this.roll, Float32Array);
+  this.pitch = copy(this.pitch, Float32Array);
+  this.ax = copy(this.ax, Float32Array); this.ay = copy(this.ay, Float32Array); this.az = copy(this.az, Float32Array);
+  this.gx = copy(this.gx, Float32Array); this.gy = copy(this.gy, Float32Array); this.gz = copy(this.gz, Float32Array);
+  this.cap = next;
+  return true;
+};
+
+SampleStore.prototype.push = function (s) {
+  if (this.n >= MAX_SAMPLES) {
+    if (!this.overflowWarned) {
+      this.overflowWarned = true;
+      toast('Byl dosažen limit ' + fmtInt(MAX_SAMPLES) + ' vzorků na senzor – další data se neukládají.', 'err');
+    }
+    return false;
+  }
+  if (this.n === this.cap) { this._grow(); }
+  const i = this.n++;
+  this.t[i] = s.t;      this.tdev[i] = s.tdev;
+  this.ml[i] = s.ml;    this.ap[i] = s.ap;
+  this.roll[i] = s.roll; this.pitch[i] = s.pitch;
+  this.ax[i] = s.ax;    this.ay[i] = s.ay;   this.az[i] = s.az;
+  this.gx[i] = s.gx;    this.gy[i] = s.gy;   this.gz[i] = s.gz;
+  return true;
+};
+
+SampleStore.prototype.clear = function () {
+  this.n = 0;
+  this.overflowWarned = false;
+};
+
+/** Index prvního vzorku ne staršího nego `windowMs` (pro okno grafu/stopu). */
+SampleStore.prototype.indexAtOrAfter = function (tMs) {
+  let lo = 0, hi = this.n;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (this.t[mid] < tMs) { lo = mid + 1; } else { hi = mid; }
+  }
+  return lo;
+};
+
+/* ==========================================================================
+   ODDÍL 4 — STAV A ODKAZY NA DOM
+   ========================================================================== */
+
+const state = {
+  sensors: [],            // Sensor[]
+  nextId: 1,
+  colorCursor: 0,         // příští kategorie v pevném pořadí slotů
+  recording: false,
+  recStart: 0,            // performance.now() v okamžiku zahájení záznamu
+  elapsedMs: 0,
+  lastStatsAt: 0,
+  stats: null,            // {bySensor:{id:stats}, aggregated, meta}
+  config: {
+    targetRadius: DEFAULTS.targetRadius,
+    symThreshold: DEFAULTS.symThreshold,
+    mlDeadband: DEFAULTS.mlDeadband,
+    smoothMs: DEFAULTS.smoothMs,
+    trailSeconds: DEFAULTS.trailSeconds,
+    chartWindow: DEFAULTS.chartWindow,
+    trailOn: DEFAULTS.trailOn,
+    groups: { g1: true, g2: true, g3: true, g4: true, g5: true, g6: true }
+  },
+  calib: null,            // probíhající kalibrace {until, pending[]}
+  sim: null,              // {timer, sensors[], tick, rand}
+  theme: 'auto',
+  pointer: { target: null, chartR: null, chartML: null },
+  selftest: false
+};
+
+const dom = {};
+function bindDom() {
+  const ids = ['btnConnect', 'btnSim', 'btnDisconnect', 'btnClear', 'btnCalib', 'btnCalibReset',
+               'btnRecord', 'btnExpRaw', 'btnExpSumCsv', 'btnExpSumJson', 'btnTheme', 'btnTest',
+               'recState', 'clock', 'rateChip', 'sampleCount', 'calibStatus', 'serialSupport',
+               'sensorList', 'noSensors', 'activeInfo', 'advisoryMany', 'guardMsg',
+               'target', 'tipTarget', 'targetScaleInfo', 'liveBox',
+               'symMarker', 'symVerdict', 'symDetail',
+               'chartR', 'chartML', 'tipR', 'tipML',
+               'groupToggles', 'statsTable', 'statsHead', 'statsBody', 'statsNote', 'statsInfo',
+               'radius', 'symThr', 'deadband', 'smoothMs', 'trailSec', 'chartWin', 'trailOn', 'calibMs'];
+  ids.forEach(function (id) { dom[id] = $(id); });
+}
+
+/* ==========================================================================
+   ODDÍL 5 — MODEL SENZORU
+   ========================================================================== */
+
+/**
+ * @param {string} kind  'serial' | 'sim'
+ * @param {object} opts  {label, mount}
+ */
+function createSensor(kind, opts) {
+  const slot = state.colorCursor % MAX_SENSORS;
+  state.colorCursor++;
+  const mount = (opts && opts.mount) || 'vertical';
+  const preset = MOUNT_PRESETS[mount] || MOUNT_PRESETS.vertical;
+  /* id se zvyšuje hned – výchozí label musí ukazovat na stejné číslo
+     (v literálu objektu se vlastnosti vyhodnocují v pořadí, jak jsou zapsány). */
+  const id = state.nextId++;
+
+  return {
+    id: id,
+    kind: kind,
+    label: (opts && opts.label) || ('Senzor ' + id),
+    slot: slot,
+    shape: MARKER_SHAPES[slot % MARKER_SHAPES.length],
+    active: true,                 // zapojen do terče, grafů i statistik
+    connected: true,
+    mount: mount,
+    swapAxes: preset.swapAxes,
+    invertML: preset.invertML,
+    invertAP: preset.invertAP,
+    offML: 0,
+    offAP: 0,
+    store: new SampleStore(),
+    /* poslední přijatá hodnota (i mimo záznam) */
+    live: null,                   // {tWall, ml, ap, roll, pitch, ax..gz, tdev}
+    info: null,                   // metadata z #INFO
+    zeroInfo: null,               // metadata z #ZERO
+    calib: null,                  // {count, ms, mlSum, apSum, done}
+    /* počitadla pro diagnostiku */
+    lines: 0, parseErrors: 0, bytes: 0, metaLines: 0,
+    lastWall: 0,
+    /* Web Serial */
+    port: null, reader: null, reading: false
+  };
+}
+
+function addSensor(kind, opts) {
+  if (state.sensors.length >= MAX_SENSORS) {
+    toast('Byl dosažen limit ' + MAX_SENSORS + ' senzorů (počet validovaných barev).', 'err');
+    return null;
+  }
+  const s = createSensor(kind, opts);
+  state.sensors.push(s);
+  renderSensorCards();
+  return s;
+}
+
+function sensorById(id) {
+  for (let i = 0; i < state.sensors.length; i++) {
+    if (state.sensors[i].id === id) { return state.sensors[i]; }
+  }
+  return null;
+}
+
+/** Pouze připojené a zaškrtnuté senzory – ty se zobrazují a počítají. */
+function activeSensors() {
+  return state.sensors.filter(function (s) { return s.active && s.connected; });
+}
+
+/**
+ * Mapování výstupních kanálů firmware (roll, pitch) na anatomické osy.
+ *
+ *   ML (mediolaterální)  : kladná hodnota = strana označená „vpravo“
+ *   AP (anteroposteriorní): kladná hodnota = směr „dopředu“
+ *
+ * @returns {{ml:number, ap:number}}
+ */
+function toBody(sensor, roll, pitch) {
+  const a = sensor.swapAxes ? pitch : roll;
+  const b = sensor.swapAxes ? roll : pitch;
+  const ml = (sensor.invertML ? -a : a) - sensor.offML;
+  const ap = (sensor.invertAP ? -b : b) - sensor.offAP;
+  return { ml: ml, ap: ap };
+}
+
+/** Čitelný zápis platného mapování, aby neuvážel uživatele hádat. */
+function mappingLabel(sensor) {
+  const src = sensor.swapAxes ? ['pitch', 'roll'] : ['roll', 'pitch'];
+  const sgn = function (inv) { return inv ? '−' : '+'; };
+  return 'ML = ' + sgn(sensor.invertML) + src[0] + ',  AP = ' + sgn(sensor.invertAP) + src[1];
+}
+
+/** Barva daného slotu; volá se při kreslení, aby reagovala na téma. */
+function sensorColor(sensor) {
+  return cssVar('--series-' + (sensor.slot + 1));
+}
+
+/**
+ * @returns {number} Počet vzorků všech aktivních senzorů v záznamu.
+ */
+function totalSamples() {
+  let n = 0;
+  for (let i = 0; i < state.sensors.length; i++) { n += state.sensors[i].store.n; }
+  return n;
+}
+
+/* ==========================================================================
+   ODDÍL 6 — PŘÍJEM DAT A PARSER
+   Jeden parser pro hardware i simulátor: vstupem je TEXT protokolu.
+   ========================================================================== */
+
+/**
+ * Zpracování metadatového řádku (#INFO, #ZERO, #STATE, #HELP, #BIAS, #ERR).
+ * Metadata se neretězí do dat; jen vylepší popisek a diagnostiku karty.
+ */
+function handleMeta(sensor, line) {
+  sensor.metaLines++;
+  const body = line.slice(1);
+  const parts = body.split(',');
+  const tag = parts[0];
+  const kv = {};
+  for (let i = 1; i < parts.length; i++) {
+    const eq = parts[i].indexOf('=');
+    if (eq > 0) { kv[parts[i].slice(0, eq)] = parts[i].slice(eq + 1); }
+    else { kv['#' + i] = parts[i]; }
+  }
+  if (tag === 'INFO') { sensor.info = kv; }
+  else if (tag === 'ZERO') { sensor.zeroInfo = kv; }
+  else if (tag === 'ERR') { toast(sensor.label + ': hláška ze zařízení – ' + body, 'err'); }
+
+  /* Rychlost z #INFO se ukládá do sensor.info (viditelná na kartě senzoru);
+     chip nahoře patří živému měření z tick(), proto se zde nepřepisuje. */
+  renderSensorCards();
+}
+
+/**
+ * Jeden řádek protokolu.
+ *  - prázdný řádek …………………… ignorovat
+ *  - '#…' …………………………… metadata
+ *  - jinak …………………………… devět čísel oddělených čárkou
+ * Řádek s špatným počtem nebo nečíselnou položkou se počítá do
+ * sensor.parseErrors a data nepoznamená – měření tím nesmí spadnout.
+ */
+function ingestLine(sensor, rawLine) {
+  let line = rawLine;
+  const last = line.length - 1;
+  if (last >= 0 && line.charCodeAt(last) === 13) { line = line.slice(0, last); }
+  line = line.trim();
+  if (line.length === 0) { return; }
+
+  if (line.charCodeAt(0) === 35) { handleMeta(sensor, line); return; }
+
+  const p = line.split(',');
+  if (p.length < PROTOCOL_COLUMNS) { sensor.parseErrors++; return; }
+
+  const tdev  = parseFloat(p[0]);
+  const roll  = parseFloat(p[1]);
+  const pitch = parseFloat(p[2]);
+  const ax = parseFloat(p[3]), ay = parseFloat(p[4]), az = parseFloat(p[5]);
+  const gx = parseFloat(p[6]), gy = parseFloat(p[7]), gz = parseFloat(p[8]);
+
+  if (!isFinite(tdev) || !isFinite(roll) || !isFinite(pitch) ||
+      !isFinite(ax) || !isFinite(ay) || !isFinite(az) ||
+      !isFinite(gx) || !isFinite(gy) || !isFinite(gz)) {
+    sensor.parseErrors++;
+    return;
+  }
+
+  sensor.lines++;
+  sensor.lastWall = performance.now();
+
+  const body = toBody(sensor, roll, pitch);
+  sensor.live = {
+    tWall: performance.now(), tdev: tdev,
+    roll: roll, pitch: pitch,
+    ax: ax, ay: ay, az: az, gx: gx, gy: gy, gz: gz,
+    ml: body.ml, ap: body.ap
+  };
+
+  /* Sběr pro kalibraci nulového středu (průměr z okna). */
+  if (sensor.calib && !sensor.calib.done) {
+    sensor.calib.mlSum += body.ml;
+    sensor.calib.apSum += body.ap;
+    sensor.calib.count++;
+  }
+
+  if (!state.recording) { return; }
+
+  sensor.store.push({
+    t: performance.now() - state.recStart,
+    tdev: tdev, ml: body.ml, ap: body.ap,
+    roll: roll, pitch: pitch,
+    ax: ax, ay: ay, az: az, gx: gx, gy: gy, gz: gz
+  });
+}
+
+/**
+ * Rozdělení příchozího bloku na řádky. Poslední neúplný útržek se
+ * podrží v sensor.residual – TCP-like proudu dat nesmí vzniknout
+ * rozpůlené číslo.
+ */
+function feedChunk(sensor, text) {
+  let buf = (sensor.residual || '') + text;
+  let idx = buf.indexOf('\n');
+  while (idx >= 0) {
+    const line = buf.slice(0, idx);
+    buf = buf.slice(idx + 1);
+    ingestLine(sensor, line);
+    idx = buf.indexOf('\n');
+  }
+  sensor.residual = buf;
+}
+
+/** Živá hodnota je platná, jenomže data přicházejí. */
+function isLive(sensor) {
+  return !!sensor.live && (performance.now() - sensor.live.tWall) < 1000;
+}
+
+/* ==========================================================================
+   ODDÍL 7 — WEB SERIAL API
+   ========================================================================== */
+
+const SERIAL_BAUD = 115200;
+
+/** Připojení dalšího zařízení – volá se opakovaně pro více senzoru. */
+async function connectSerial() {
+  if (!('serial' in navigator)) {
+    toast('Web Serial API zde není k dispozici (potřebuješ Chrome nebo Edge).', 'err');
+    return;
+  }
+  let port;
+  try {
+    port = await navigator.serial.requestPort();
+  } catch (e) {
+    return;                              // uživatel volbu zrušil – není chyba
+  }
+
+  const sensor = addSensor('serial', { label: 'Senzor ' + state.nextId });
+  if (!sensor) { return; }
+  sensor.port = port;
+
+  const usb = (typeof port.getInfo === 'function') ? port.getInfo() : {};
+  sensor.usbIds = usb;
+
+  try {
+    await port.open({ baudRate: SERIAL_BAUD, dataBits: 8, stopBits: 1, parity: 'none' });
+  } catch (e) {
+    toast('Port nelze otevřít (' + (e && e.message ? e.message : e) + ').', 'err');
+    removeSensor(sensor.id);
+    return;
+  }
+
+  toast(sensor.label + ': port otevřen, 115200 Bd.', 'ok');
+  readLoop(sensor);
+}
+
+/** Čtecí smyčka jednoho zařízení – běží, dokud se nepřeruší. */
+async function readLoop(sensor) {
+  if (!sensor.port || !sensor.port.readable) { return; }
+  sensor.reading = true;
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let reader = null;
+  try {
+    reader = sensor.port.readable.getReader();
+    sensor.reader = reader;
+    while (true) {
+      const result = await reader.read();
+      if (result.done) { break; }
+      if (!result.value || result.value.length === 0) { continue; }
+      sensor.bytes += result.value.length;
+      feedChunk(sensor, decoder.decode(result.value, { stream: true }));
+    }
+  } catch (e) {
+    if (sensor.reading) {
+      toast(sensor.label + ': čtení přerušeno (' + (e && e.message ? e.message : e) + ').', 'err');
+    }
+  }
+  if (reader) {
+    try { reader.releaseLock(); } catch (e) { /* uzamceny reader – v pořádku */ }
+  }
+  sensor.reader = null;
+  if (sensor.reading) { markDisconnected(sensor, 'tok dat skončil'); }
+}
+
+/** Odpojení jednoho senzoru: zrušit čtení, uvolnit, zavřít port. */
+async function disconnectSensor(sensor, reason) {
+  sensor.reading = false;
+  const reader = sensor.reader;
+  if (reader) {
+    try { await reader.cancel(); } catch (e) { /* již zrušeno */ }
+    try { reader.releaseLock(); } catch (e) { /* již uvolněno */ }
+    sensor.reader = null;
+  }
+  if (sensor.port) {
+    try { await sensor.port.close(); } catch (e) { /* již zavřeno */ }
+  }
+  markDisconnected(sensor, reason || 'odpojeno');
+}
+
+function markDisconnected(sensor, reason) {
+  if (!sensor.connected) { return; }
+  sensor.connected = false;
+  sensor.live = null;
+  toast(sensor.label + ': odpojeno (' + reason + '). Data zůstávají.', 'err');
+  renderSensorCards();
+}
+
+async function disconnectAll() {
+  const list = state.sensors.slice();
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].kind === 'serial' && list[i].connected) {
+      await disconnectSensor(list[i], 'odpojeno uživatelem');
+    } else if (list[i].connected) {
+      markDisconnected(list[i], 'odpojeno uživatelem');
+    }
+  }
+  stopSimulator(true);
+}
+
+/** Vyhození karty senzoru ze seznamu (data tím zanikají). */
+function removeSensor(id) {
+  const s = sensorById(id);
+  if (!s) { return; }
+  if (s.kind === 'serial' && s.connected) { disconnectSensor(s, 'odebrán'); }
+  const i = state.sensors.indexOf(s);
+  if (i >= 0) { state.sensors.splice(i, 1); }
+  if (state.stats && state.stats.bySensor) { delete state.stats.bySensor[id]; }
+  renderSensorCards();
+}
+
+/* ==========================================================================
+   ODDÍL 8 — SIMULÁTOR
+   Dva virtuální senzory. Vystupuje z nich TEXT PROTOKOLU, ne interní objekty,
+   takže se ověří i parser. Generátor je deterministický (seed), tedy
+   SELFTEST je reprodukovatelný.
+   ========================================================================== */
+
+const SIM_SPECS = [
+  {
+    label: 'Sim 1 · Bedra L3–L5 (mírná preference vpravo)',
+    mount: 'vertical',
+    mlBias: 0.65,           // ° – trvalý posun, který vytváří preferenci strany
+    mlAmp: 0.42, apAmp: 0.34,
+    tau: 1.1                // s – časová konstanta Ornsteinova–Uhlenbeckova procesu
+  },
+  {
+    label: 'Sim 2 · Reference (symetrický)',
+    mount: 'horizontal',
+    mlBias: 0.0,
+    mlAmp: 0.30, apAmp: 0.26,
+    tau: 1.4
+  }
+];
+
+const SIM_HZ = 50;
+const SIM_DT = 1 / SIM_HZ;
+
+/**
+ * Vytvoří generátor jednoho virtuálního senzoru.
+ *
+ * Model: Ornsteinův–Uhlenbeckův proces (táhne se zpět k průměru, tedy
+ * nedriftuje) plus dvě periodické složky (0,31 Hz a 0,73 Hz) představující
+ * fyziologický sway. Z náklonu se zpětně spočítají úhly, které očekávaně
+ * odpovídají vzorcům pro vodorovný senzor, a derivací získá gyroskop.
+ */
+function makeSimGenerator(spec, rand) {
+  const phi = Math.exp(-SIM_DT / spec.tau);
+  const ouSigma = spec.mlAmp * Math.sqrt(1 - phi * phi);
+  const apSigma = spec.apAmp * Math.sqrt(1 - phi * phi);
+  let ml = spec.mlBias, ap = 0;
+  let prevRoll = 0, prevPitch = 0;
+  let k = 0;
+  let tdev = 3700;                       // předstírá running millis()
+
+  return function next(sensor) {
+    k++;
+    const t = k * SIM_DT;
+
+    ml = ml * phi + ouSigma * gauss(rand) + spec.mlBias * (1 - phi);
+    ap = ap * phi + apSigma * gauss(rand);
+
+    const swayMl = ml
+      + spec.mlAmp * 0.30 * Math.sin(2 * Math.PI * 0.31 * t)
+      + spec.mlAmp * 0.10 * Math.sin(2 * Math.PI * 1.70 * t + 0.7);
+    const swayAp = ap
+      + spec.apAmp * 0.45 * Math.sin(2 * Math.PI * 0.73 * t + 1.3)
+      + spec.apAmp * 0.12 * Math.sin(2 * Math.PI * 2.10 * t);
+
+    /* Zpětný překlad z anatomických os na kanály firmware. */
+    const a = sensor.invertML ? -swayMl : swayMl;
+    const b = sensor.invertAP ? -swayAp : swayAp;
+    const roll  = sensor.swapAxes ? b : a;
+    const pitch = sensor.swapAxes ? a : b;
+
+    /* Úhlová rychlost z diferenci (představuje gyroskop senzoru). */
+    const gx = (roll - prevRoll) / SIM_DT;
+    const gy = (pitch - prevPitch) / SIM_DT;
+    prevRoll = roll; prevPitch = pitch;
+
+    /* Accel z náklonu (OSA Z vzhůru): u = Rᵀ·[0,0,1]. */
+    const rr = roll * Math.PI / 180, pp = pitch * Math.PI / 180;
+    const ax = -Math.sin(pp) + 0.0035 * gauss(rand);
+    const ay = Math.sin(rr) * Math.cos(pp) + 0.0035 * gauss(rand);
+    const az = Math.cos(rr) * Math.cos(pp) + 0.0035 * gauss(rand);
+
+    tdev += SIM_DT * 1000;
+    return tdev.toFixed(0) + ',' +
+      roll.toFixed(3) + ',' + pitch.toFixed(3) + ',' +
+      ax.toFixed(4) + ',' + ay.toFixed(4) + ',' + az.toFixed(4) + ',' +
+      gx.toFixed(3) + ',' + gy.toFixed(3) + ',' + (0.35 * gauss(rand)).toFixed(3);
+  };
+}
+
+function startSimulator() {
+  if (state.sim) { return; }
+  const rand = mulberry32(SIM_SEED);
+  const gens = [];
+  const made = [];
+  for (let i = 0; i < SIM_SPECS.length; i++) {
+    const spec = SIM_SPECS[i];
+    const s = addSensor('sim', { label: spec.label, mount: spec.mount });
+    if (!s) { break; }
+    s.simSpec = spec;
+    s.simNext = makeSimGenerator(spec, rand);
+    s.simClock = 0;
+    gens.push(s);
+    made.push(s);
+    /* Metadata jako první řádek – přesně jako to dělá firmware. */
+    feedChunk(s, '#INFO,device=SIMULATOR,imu=virtual-MPU6886,firmware=sim-1.0.0,' +
+      'sample_rate_hz=' + SIM_HZ + ',alpha=0.96,gravity_axis=' +
+      (spec.mount === 'vertical' ? 'Y' : 'Z') + ',calibrated=1\n');
+  }
+  if (made.length === 0) { return; }
+
+  let last = performance.now();
+  const timer = setInterval(function () {
+    const now = performance.now();
+    let due = Math.round((now - last) / (1000 / SIM_HZ));
+    last = now;
+    if (due > 4) { due = 4; }             // nedohonovat prodlení zálohy
+    for (let n = 0; n < due; n++) {
+      for (let i = 0; i < made.length; i++) {
+        const s = made[i];
+        if (!s.connected) { continue; }
+        s.simClock++;
+        feedChunk(s, s.simNext(s) + '\n');
+      }
+    }
+  }, 1000 / SIM_HZ);
+
+  state.sim = { timer: timer, sensors: made, rand: rand };
+  dom.btnSim.textContent = 'Zastavit simulátor';
+  dom.btnSim.setAttribute('aria-pressed', 'true');
+  toast('Simulátor běží: ' + made.length + ' virtuální senzory, ' + SIM_HZ + ' Hz, seed ' + SIM_SEED + '.', 'ok');
+}
+
+function stopSimulator(silent) {
+  if (!state.sim) { return; }
+  clearInterval(state.sim.timer);
+  const list = state.sim.sensors;
+  for (let i = 0; i < list.length; i++) {
+    list[i].connected = false;
+    list[i].live = null;
+  }
+  state.sim = null;
+  dom.btnSim.textContent = 'Spustit simulátor';
+  dom.btnSim.setAttribute('aria-pressed', 'false');
+  renderSensorCards();
+  if (!silent) { toast('Simulátor zastaven.'); }
+}
+
+function toggleSimulator() {
+  if (state.sim) { stopSimulator(); } else { startSimulator(); }
+}
+
+/* ==========================================================================
+   ODDÍL 9 — KALIBRACE NULOVÉHO STŘEDU
+   Průměr ML/AP z kalibračního okna se uloží jako offset. Funguje pro
+   každý připojený senzor zvlášť, ale spouští se jedním tlačítkem pro vše
+   najednou – přesně jak se u měření používá.
+   ========================================================================== */
+
+function startZeroCalibration() {
+  const targets = state.sensors.filter(function (s) { return s.connected; });
+  if (targets.length === 0) {
+    toast('Není připojený žádný senzor – není co kalibrovat.', 'err');
+    return;
+  }
+  const ms = clamp(parseFloat(dom.calibMs.value) || 1000, 200, 10000);
+  const now = performance.now();
+  targets.forEach(function (s) {
+    s.calib = { ms: ms, start: now, count: 0, mlSum: 0, apSum: 0, done: false };
+  });
+  state.calib = { ids: targets.map(function (s) { return s.id; }), started: now, ms: ms };
+  dom.calibStatus.textContent = 'Kalibruji ' + targets.length + ' senzorů – nehybat…';
+  dom.calibStatus.style.color = cssVar('--status-warning');
+  renderSensorCards();
+}
+
+/** Volané v pravidelném tiku; vyhodnotí uplynutí okna a spočítá offsety. */
+function pumpCalibration() {
+  if (!state.calib) { return; }
+  const now = performance.now();
+  let waiting = 0, done = 0, failed = 0;
+
+  state.calib.ids.forEach(function (id) {
+    const s = sensorById(id);
+    if (!s || !s.calib) { return; }
+    if (s.calib.done) { done++; return; }
+    if (now - s.calib.start < s.calib.ms) { waiting++; return; }
+
+    if (s.calib.count >= 5) {
+      s.offML = s.calib.mlSum / s.calib.count;
+      s.offAP = s.calib.apSum / s.calib.count;
+      s.zeroInfo = { valid: String(s.calib.count), offML: s.offML.toFixed(4), offAP: s.offAP.toFixed(4) };
+      s.calib.done = true;
+      done++;
+    } else if (now - s.calib.start > s.calib.ms + 3000) {
+      s.calib.done = true;               // senzor nic neposílal → vzdat to za něj
+      failed++;
+    } else {
+      waiting++;                         // počkat ještě na data
+    }
+  });
+
+  if (waiting > 0) { return; }
+
+  const n = state.calib.ids.length;
+  state.calib = null;
+  state.sensors.forEach(function (s) { s.calib = null; });
+  dom.calibStatus.style.color = failed ? cssVar('--status-critical') : cssVar('--status-good');
+  dom.calibStatus.textContent = 'Kalibrováno v ' + new Date().toLocaleTimeString('cs-CZ') +
+    ' · ' + done + '/' + n + ' senzorů' + (failed ? ' · ' + failed + ' bez dat' : '') + '.';
+  toast('Nulový střed nastaven (' + done + '/' + n + ').', failed ? 'err' : 'ok');
+  renderSensorCards();
+  requestStats(true);
+}
+
+function resetOffsets() {
+  let n = 0;
+  state.sensors.forEach(function (s) {
+    if (s.offML !== 0 || s.offAP !== 0) { n++; }
+    s.offML = 0; s.offAP = 0; s.calib = null; s.zeroInfo = null;
+  });
+  state.calib = null;
+  dom.calibStatus.style.color = '';
+  dom.calibStatus.textContent = 'Offsety vymazány (' + n + ' senzorů) – nulový střed je 0,0.';
+  renderSensorCards();
+  requestStats(true);
+}
+
+/* ==========================================================================
+   ODDÍL 10 — STATISTICKÝ MOTOR
+   Jeden průchod historií senzoru, O(N), konstantní pomocná paměť.
+   Definice ukazatelů jsou zdokumentovány u každé skupiny a popsány
+   i ve vzorcích v README.md – musí zůstat shodné.
+   ========================================================================== */
+
+/**
+ * Vyhodnotí dominanci strany z poměru času.
+ * @param {number} thr  práh v procentních bodech (výchozí 5)
+ */
+function sideVerdict(pctLeft, pctRight, thr) {
+  if (!isFinite(pctLeft) || !isFinite(pctRight)) {
+    return { text: '—', side: 0, diff: NaN };
+  }
+  const d = pctRight - pctLeft;
+  if (Math.abs(d) <= thr) {
+    return { text: 'Symetrický postoj', side: 0, diff: d };
+  }
+  return {
+    text: d > 0 ? 'Pravá strana (preferovaná pravá „stojná“ noha)'
+                : 'Levá strana (preferovaná levá „stojná“ noha)',
+    side: d > 0 ? 1 : -1,
+    diff: d
+  };
+}
+
+/**
+ * @param {SampleStore} store
+ * @param {object} cfg  nastavení z state.config
+ * @returns {object|null} null při nedostatku dat
+ */
+function computeStats(store, cfg) {
+  const n = store.n;
+  if (n < 2) { return null; }
+
+  const t = store.t, ml = store.ml, ap = store.ap;
+  const R = cfg.targetRadius;
+  const deadband = cfg.mlDeadband;
+
+  /* Délka okna vyhlazení počtu vzorků z průměrné vzorkovací periody. */
+  const nominalDt = (t[n - 1] - t[0]) / 1000 / (n - 1);
+  const W = (cfg.smoothMs > 0 && nominalDt > 0)
+    ? clamp(Math.round((cfg.smoothMs / 1000) / nominalDt), 1, 200)
+    : 1;
+
+  const bufM = new Float64Array(W);
+  const bufA = new Float64Array(W);
+  let bIdx = 0, filled = 0, sM = 0, sA = 0;
+
+  /* Akumulátory. */
+  let sumML = 0, sumAP = 0, sumML2 = 0, sumAP2 = 0, sumMLAP = 0, sumR = 0;
+  let minML = Infinity, maxML = -Infinity, minAP = Infinity, maxAP = -Infinity;
+  let path = 0, pathML = 0, pathAP = 0;
+  let effDur = 0, gaps = 0;
+  let inCount = 0, timeIn = 0, run = 0, longestRun = 0;
+  let leftCount = 0, rightCount = 0;
+  let peakSpeed = -Infinity;
+  let jerkSum = 0, jerkCount = 0;
+
+  /* Předchozí hodnoty pro retenci derivací (vyhlazená poloha → rychlost
+     → zrychlení → jerk). NaN znamená „ještě nemáme k dispozici“. */
+  let prevMs = NaN, prevAs = NaN;
+  let prevVx = NaN, prevVy = NaN, prevVxT = NaN;
+  let prevAx = NaN, prevAy = NaN, prevAxT = NaN;
+
+  for (let i = 0; i < n; i++) {
+    const m = ml[i], a = ap[i];
+
+    /* --- základní součty --------------------------------------------------------------- */
+    sumML += m; sumAP += a;
+    sumML2 += m * m; sumAP2 += a * a;
+    sumMLAP += m * a;
+    const r = Math.sqrt(m * m + a * a);
+    sumR += r;
+    if (m < minML) { minML = m; }
+    if (m > maxML) { maxML = m; }
+    if (a < minAP) { minAP = a; }
+    if (a > maxAP) { maxAP = a; }
+
+    /* --- laterální preference (mrtvé pásmo kolem nuly) -------------------------------- */
+    if (m < -deadband) { leftCount++; }
+    else if (m > deadband) { rightCount++; }
+
+    /* --- dt a casy --------------------------------------------------------------------- */
+    const dtPrev = (i > 0) ? (t[i] - t[i - 1]) / 1000 : 0;
+    const dtOk = (i > 0) && dtPrev > 0 && dtPrev <= GAP_SECONDS;
+    if (i > 0 && !dtOk) { gaps++; run = 0; }
+    if (dtOk) {
+      effDur += dtPrev;
+      /* dráha se počítá z NEVYHLAZENÝCH souřadnic – je to definice dráhy */
+      const dm = m - ml[i - 1], da = a - ap[i - 1];
+      path += Math.sqrt(dm * dm + da * da);
+      pathML += Math.abs(dm);
+      pathAP += Math.abs(da);
+    }
+
+    /* --- setrváni v cílové zóně -------------------------------------------------------- */
+    if (r <= R) {
+      inCount++;
+      if (dtOk) {
+        timeIn += dtPrev;
+        run += dtPrev;
+        if (run > longestRun) { longestRun = run; }
+      }
+    } else {
+      run = 0;
+    }
+
+    /* --- klouzavý průměr polohy (pro derivace) ----------------------------------------- */
+    if (filled === W) { sM -= bufM[bIdx]; sA -= bufA[bIdx]; } else { filled++; }
+    bufM[bIdx] = m; bufA[bIdx] = a;
+    sM += m; sA += a;
+    bIdx = (bIdx + 1) % W;
+    const cnt = Math.min(filled, W);
+    const sm = sM / cnt, sa = sA / cnt;
+
+    /* --- rychlost ze vyhlazene polohy -------------------------------------------------- */
+    if (cnt === W && dtOk && isFinite(prevMs)) {
+      const vx = (sm - prevMs) / dtPrev;
+      const vy = (sa - prevAs) / dtPrev;
+      const speed = Math.sqrt(vx * vx + vy * vy);
+      if (speed > peakSpeed) { peakSpeed = speed; }
+
+      /* --- zrychlení ------------------------------------------------------------------ */
+      if (isFinite(prevVx) && isFinite(prevVxT)) {
+        const dt2 = (t[i] - prevVxT) / 1000;
+        if (dt2 > 0 && dt2 <= GAP_SECONDS) {
+          const aX = (vx - prevVx) / dt2;
+          const aY = (vy - prevVy) / dt2;
+
+          /* --- jerk ------------------------------------------------------------------- */
+          if (isFinite(prevAx) && isFinite(prevAxT)) {
+            const dt3 = (t[i] - prevAxT) / 1000;
+            if (dt3 > 0 && dt3 <= GAP_SECONDS) {
+              const jX = (aX - prevAx) / dt3;
+              const jY = (aY - prevAy) / dt3;
+              jerkSum += jX * jX + jY * jY;
+              jerkCount++;
+            }
+          }
+          prevAx = aX; prevAy = aY; prevAxT = t[i];
+        }
+      }
+      prevVx = vx; prevVy = vy; prevVxT = t[i];
+    }
+    if (cnt === W) { prevMs = sm; prevAs = sa; }
+  }
+
+  const durationS = (t[n - 1] - t[0]) / 1000;
+  if (!(durationS > 0)) { return null; }
+
+  /* --- velikost výchylky -------------------------------------------------------------- */
+  const rmsML = Math.sqrt(sumML2 / n);
+  const rmsAP = Math.sqrt(sumAP2 / n);
+
+  /* --- kovarianční matice (výběrová, n-1) a 95% elipsa -------------------------------- */
+  const denom = (n > 1) ? (n - 1) : 1;
+  const cMM = (sumML2 - sumML * sumML / n) / denom;
+  const cAA = (sumAP2 - sumAP * sumAP / n) / denom;
+  const cMA = (sumMLAP - sumML * sumAP / n) / denom;
+  const trace = cMM + cAA;
+  const det = cMM * cAA - cMA * cMA;
+  const disc = Math.sqrt(Math.max(0, trace * trace / 4 - Math.max(0, det)));
+  const lam1 = Math.max(0, trace / 2 + disc);
+  const lam2 = Math.max(0, trace / 2 - disc);
+
+  /* --- laterální preference ------------------------------------------------------------ */
+  const lrTotal = leftCount + rightCount;
+  const pctLeft = lrTotal > 0 ? (leftCount / lrTotal) * 100 : NaN;
+  const pctRight = lrTotal > 0 ? (rightCount / lrTotal) * 100 : NaN;
+
+  return {
+    samples: n,
+    durationS: durationS,
+    effDurationS: effDur,
+    gaps: gaps,
+    windowSamples: W,
+
+    rmsTotal: Math.sqrt((sumML2 + sumAP2) / n),
+    rmsML: rmsML,
+    rmsAP: rmsAP,
+    meanRadius: sumR / n,
+
+    meanSpeed: effDur > 0 ? path / effDur : NaN,
+    meanSpeedML: effDur > 0 ? pathML / effDur : NaN,
+    meanSpeedAP: effDur > 0 ? pathAP / effDur : NaN,
+    peakSpeed: isFinite(peakSpeed) ? peakSpeed : NaN,
+
+    timeInPct: effDur > 0 ? (timeIn / effDur) * 100 : NaN,
+    timeInAbs: timeIn,
+    longestRun: longestRun,
+    samplesInZone: inCount,
+
+    p2pML: maxML - minML,
+    p2pAP: maxAP - minAP,
+    path: path,
+
+    area95: Math.PI * CHI2_2DOF_95 * Math.sqrt(Math.max(0, det)),
+    semiMajor: Math.sqrt(CHI2_2DOF_95 * lam1),
+    semiMinor: Math.sqrt(CHI2_2DOF_95 * lam2),
+    jerkRms: jerkCount > 0 ? Math.sqrt(jerkSum / jerkCount) : NaN,
+
+    pctLeft: pctLeft,
+    pctRight: pctRight,
+    meanML: sumML / n,
+    meanAP: sumAP / n,
+    side: sideVerdict(pctLeft, pctRight, cfg.symThreshold).text,
+    sideObj: sideVerdict(pctLeft, pctRight, cfg.symThreshold)
+  };
+}
+
+/**
+ * Živá hodnota (skupina 1) – poslední vzorek, ne průměr.
+ */
+function liveValue(sensor, key) {
+  const l = sensor.live;
+  if (l) {
+    if (key === 'curML') { return l.ml; }
+    if (key === 'curAP') { return l.ap; }
+    return Math.sqrt(l.ml * l.ml + l.ap * l.ap);
+  }
+  const st = sensor.store, i = st.n - 1;
+  if (i >= 0) {
+    if (key === 'curML') { return st.ml[i]; }
+    if (key === 'curAP') { return st.ap[i]; }
+    return Math.sqrt(st.ml[i] * st.ml[i] + st.ap[i] * st.ap[i]);
+  }
+  return NaN;
+}
+
+/** Hodnota jedne metriky pro jeden senzor. */
+function metricValue(sensor, metric, stats) {
+  if (metric.live) { return liveValue(sensor, metric.key); }
+  if (!stats) { return NaN; }
+  if (metric.key === 'side') { return stats.side; }
+  const v = stats[metric.key];
+  return (typeof v === 'number') ? v : NaN;
+}
+
+/**
+ * Agregace přes aktivní senzory: prostý průměr hodnot jednotlivých
+ * senzorů (neváženo – všechny senzory mají stejnou vzorkovací frekvenci).
+ * Textová metrika (strana) se vyhodnotí z průměrných podílů zvlášť.
+ */
+function aggregateValues(perSensor, metric) {
+  if (metric.key === 'side') { return null; }   // textovou metrikou se průměrovat nedá
+  const nums = [];
+  for (let i = 0; i < perSensor.length; i++) {
+    const v = metricValue(perSensor[i].sensor, metric, perSensor[i].stats);
+    if (typeof v === 'number' && isFinite(v)) { nums.push(v); }
+  }
+  return meanOf(nums);
+}
+
+/**
+ * Spočítá vše, co aplikace i export potřebují.
+ * @returns {{rows: Array, aggregated: object|null, meta: object}}
+ */
+function buildStats() {
+  const list = activeSensors();
+  const rows = list.map(function (s) {
+    return { sensor: s, stats: computeStats(s.store, state.config) };
+  });
+
+  const aggregated = {};
+  STAT_GROUPS.forEach(function (g) {
+    g.metrics.forEach(function (m) {
+      aggregated[m.key] = aggregateValues(rows, m);
+    });
+  });
+  const lr = sideVerdict(aggregated.pctLeft, aggregated.pctRight, state.config.symThreshold);
+  aggregated.side = lr.text;
+  aggregated.sideObj = lr;
+
+  let total = 0, longestDur = 0;
+  rows.forEach(function (r) {
+    total += r.sensor.store.n;
+    if (r.stats && r.stats.durationS > longestDur) { longestDur = r.stats.durationS; }
+  });
+
+  return {
+    rows: rows,
+    aggregated: aggregated,
+    meta: {
+      generated: new Date().toISOString(),
+      activeCount: list.length,
+      totalSamples: total,
+      durationS: longestDur,
+      radius: state.config.targetRadius,
+      symThreshold: state.config.symThreshold,
+      mlDeadband: state.config.mlDeadband,
+      smoothMs: state.config.smoothMs,
+      recording: state.recording,
+      elapsedMs: state.elapsedMs
+    }
+  };
+}
+
+/* ==========================================================================
+   ODDÍL 11 — KRESLICÍ VRSTVA
+   Barvy se čtou z CSS custom properties, takže canvas používá stejné
+   barevné tokeny jako rozvržení – pro světlý i tmavý režim.
+   ========================================================================== */
+
+/** Připraví canvas na devicePixelRatio a vrátí kontext v logických px. */
+function prepCanvas(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(60, Math.round(rect.width));
+  const h = Math.max(60, Math.round(rect.height));
+  const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) {
+    canvas.width = pw; canvas.height = ph;
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx: ctx, w: w, h: h };
+}
+
+/** Krátký název do popisků a sloupců. */
+function shortLabel(sensor) {
+  const base = String(sensor.label).split('·')[0].trim() || sensor.label;
+  return base.length > 15 ? base.slice(0, 14) + '…' : base;
+}
+
+/**
+ * Značka senzoru – tvar + barva. Dvojí kódování (tvar i barva) proto,
+ * že barva sama není bezpečným kódováním identity. Okraj v barvě plochy
+ * odděluje překrývající se značky.
+ */
+function drawMarker(ctx, x, y, r, shape, color, surface) {
+  ctx.save();
+  ctx.beginPath();
+  switch (shape) {
+    case 'square':
+      ctx.rect(x - r, y - r, r * 2, r * 2);
+      break;
+    case 'triangle':
+      ctx.moveTo(x, y - r); ctx.lineTo(x + r, y + r * 0.85); ctx.lineTo(x - r, y + r * 0.85);
+      ctx.closePath();
+      break;
+    case 'triangleDown':
+      ctx.moveTo(x, y + r); ctx.lineTo(x + r, y - r * 0.85); ctx.lineTo(x - r, y - r * 0.85);
+      ctx.closePath();
+      break;
+    case 'diamond':
+      ctx.moveTo(x, y - r * 1.1); ctx.lineTo(x + r, y); ctx.lineTo(x, y + r * 1.1); ctx.lineTo(x - r, y);
+      ctx.closePath();
+      break;
+    case 'cross': {
+      const a = r * 0.38;
+      ctx.rect(x - a, y - r, a * 2, r * 2);
+      ctx.rect(x - r, y - a, r * 2, a * 2);
+      break;
+    }
+    case 'hexagon':
+      for (let i = 0; i < 6; i++) {
+        const ang = Math.PI / 6 + i * Math.PI / 3;
+        const px = x + r * Math.cos(ang), py = y + r * Math.sin(ang);
+        if (i === 0) { ctx.moveTo(px, py); } else { ctx.lineTo(px, py); }
+      }
+      ctx.closePath();
+      break;
+    case 'star':
+      for (let i = 0; i < 8; i++) {
+        const rr = (i % 2 === 0) ? r * 1.15 : r * 0.48;
+        const ang = -Math.PI / 2 + i * Math.PI / 4;
+        const px = x + rr * Math.cos(ang), py = y + rr * Math.sin(ang);
+        if (i === 0) { ctx.moveTo(px, py); } else { ctx.lineTo(px, py); }
+      }
+      ctx.closePath();
+      break;
+    default:
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+  }
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.lineWidth = 2;                    // 2px okraj v barve plochy
+  ctx.strokeStyle = surface;
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Terč. Osa X = ML (klad = strana „vpravo“), osa Y = AP (klad = „dopředu“,
+ * na obrazovce nahoru). Měřítko se přizpůsobí rozsahu dat, ale nikdy
+ * nesmí být menší než 1,4× cílového poloměru, aby zůstala čitelná zóna.
+ */
+function drawTarget() {
+  const c = prepCanvas(dom.target);
+  const ctx = c.ctx;
+  const surface = cssVar('--surface-1');
+  const grid = cssVar('--grid');
+  const axis = cssVar('--axis');
+  const muted = cssVar('--text-muted');
+  const ink = cssVar('--text-primary');
+  const ink2 = cssVar('--text-secondary');
+  const good = cssVar('--status-good');
+  const critical = cssVar('--status-critical');
+
+  ctx.fillStyle = surface;
+  ctx.fillRect(0, 0, c.w, c.h);
+
+  const list = activeSensors();
+  const R = state.config.targetRadius;
+
+  /* Rozsah z dat (poslední stopa + živé hodnoty). */
+  let observed = 0;
+  list.forEach(function (s) {
+    if (s.live) {
+      observed = Math.max(observed, Math.abs(s.live.ml), Math.abs(s.live.ap));
+    }
+    const st = s.store;
+    const from = state.config.trailSeconds > 0
+      ? st.indexAtOrAfter(Math.max(0, (st.n ? st.t[st.n - 1] : 0) - state.config.trailSeconds * 1000))
+      : Math.max(0, st.n - 1);
+    for (let i = from; i < st.n; i++) {
+      const am = Math.abs(st.ml[i]), aa = Math.abs(st.ap[i]);
+      if (am > observed) { observed = am; }
+      if (aa > observed) { observed = aa; }
+    }
+  });
+  const half = Math.max(R * 1.4, observed * 1.12, 1.2);
+  const pad = 40;
+  const cx = c.w / 2, cy = c.h / 2;
+  const scale = (Math.min(c.w, c.h) / 2 - pad) / half;
+  const X = function (ml) { return cx + ml * scale; };
+  const Y = function (ap) { return cy - ap * scale; };
+
+  /* --- mřížka: soustředné kružnice ve krocích z množiny {1,2,5} ------ */
+  const step = niceStep(half / 2.4);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = grid;
+  for (let g = step; g <= half + 1e-9; g += step) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, g * scale, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = muted;
+    ctx.font = '11px ' + FONT;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(fmtTick(g), cx + 3, cy - g * scale - 2);
+  }
+  /* osy */
+  ctx.strokeStyle = axis;
+  ctx.beginPath();
+  ctx.moveTo(pad * 0.55, cy); ctx.lineTo(c.w - pad * 0.55, cy);
+  ctx.moveTo(cx, pad * 0.55); ctx.lineTo(cx, c.h - pad * 0.55);
+  ctx.stroke();
+
+  /* --- cílová zóna ---------------------------------------------------- */
+  ctx.beginPath();
+  ctx.arc(cx, cy, R * scale, 0, Math.PI * 2);
+  ctx.fillStyle = hexToRgba(good, 0.10);
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = good;
+  ctx.stroke();
+  ctx.fillStyle = good;
+  ctx.font = 'bold 11px ' + FONT;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'bottom';
+  ctx.fillText('CÍL  R = ' + R.toFixed(1) + '°', cx, cy - R * scale - 4);
+
+  /* --- stopy pohybu --------------------------------------------------- */
+  const trailSec = state.config.trailSeconds;
+  if (state.config.trailOn && trailSec > 0) {
+    list.forEach(function (s) {
+      const st = s.store;
+      if (st.n < 2) { return; }
+      const lastT = st.t[st.n - 1];
+      const from = st.indexAtOrAfter(Math.max(0, lastT - trailSec * 1000));
+      const total = st.n - from;
+      if (total < 2) { return; }
+      const color = sensorColor(s);
+      const BUCKETS = 6;
+      ctx.lineWidth = 2;
+      ctx.lineJoin = 'round';
+      for (let b = 0; b < BUCKETS; b++) {
+        const i0 = from + Math.floor(total * b / BUCKETS);
+        const i1 = from + Math.floor(total * (b + 1) / BUCKETS);
+        if (i1 <= i0) { continue; }
+        ctx.globalAlpha = 0.12 + 0.78 * ((b + 1) / BUCKETS);
+        ctx.strokeStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(X(st.ml[i0]), Y(st.ap[i0]));
+        for (let i = i0 + 1; i <= i1 && i < st.n; i++) {
+          ctx.lineTo(X(st.ml[i]), Y(st.ap[i]));
+        }
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    });
+  }
+
+  /* --- aktuální poloha + přímý popisek -------------------------------- */
+  const marks = [];
+  list.forEach(function (s) {
+    const l = s.live || lastStored(s);
+    if (!l) { return; }
+    const x = X(l.ml), y = Y(l.ap);
+    const r = Math.sqrt(l.ml * l.ml + l.ap * l.ap);
+    const color = sensorColor(s);
+    drawMarker(ctx, x, y, 6, s.shape, color, surface);
+    marks.push({ x: x, y: y, sensor: s, r: r });
+
+    const inside = r <= R;
+    const label = shortLabel(s);
+    ctx.font = '11px ' + FONT;
+    const tw = ctx.measureText(label).width;
+    let lx = x + 11, ly = y - 9;
+    if (lx + tw + 6 > c.w) { lx = x - 11 - tw; }
+    if (ly - 12 < 0) { ly = y + 18; }
+    /* pozadí popisku přes datovou stopu – popisek musí být čitelný */
+    ctx.fillStyle = hexToRgba(surface, 0.85);
+    ctx.fillRect(lx - 3, ly - 12, tw + 6, 15);
+    ctx.fillStyle = ink;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(label, lx, ly);
+    ctx.fillStyle = inside ? good : critical;
+    ctx.font = 'bold 11px ' + FONT;
+    ctx.fillText((inside ? '✓ ' : '✗ ') + r.toFixed(1) + '°',
+      lx + tw + 8, ly);
+  });
+  state.pointer.target = marks;
+
+  /* --- okrajové popisky osa (neutrální, mapování je uživatelské) ------- */
+  ctx.fillStyle = muted;
+  ctx.font = '11px ' + FONT;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText('ML + (strana „vpravo“) →', cx + (c.w / 2 - pad * 0.55) / 2 + 26, cy + 6);
+  ctx.fillText('← ML − (strana „vlevo“)', cx - (c.w / 2 - pad * 0.55) / 2 - 26, cy + 6);
+  ctx.textBaseline = 'middle';
+  ctx.save();
+  ctx.translate(cx - 8, pad * 0.55 + 44); ctx.rotate(-Math.PI / 2);
+  ctx.fillText('AP + (dopředu)', 0, 0);
+  ctx.restore();
+  ctx.save();
+  ctx.translate(cx + 8, c.h - pad * 0.55 - 44); ctx.rotate(Math.PI / 2);
+  ctx.fillText('AP − (dozadu)', 0, 0);
+  ctx.restore();
+
+  if (list.length === 0) {
+    ctx.fillStyle = muted;
+    ctx.font = '13px ' + FONT;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('Žádný aktivní senzor', cx, cy + 30);
+  }
+
+  dom.targetScaleInfo.textContent = 'měřítko ±' + half.toFixed(1) + '° · ' +
+    list.length + ' aktivní · ' + (state.config.trailOn ? 'stopa ' + trailSec + ' s' : 'stopa vypnuta');
+}
+
+/** Poslední uložený vzorek jako náhrada za živou hodnotu. */
+function lastStored(sensor) {
+  const st = sensor.store, i = st.n - 1;
+  if (i < 0) { return null; }
+  return { ml: st.ml[i], ap: st.ap[i], tdev: st.tdev[i] };
+}
+
+/** Krok popisku osy – bez zbytečných nul. */
+function fmtTick(v) {
+  const a = Math.abs(v);
+  return (a >= 10 ? v.toFixed(0) : v.toFixed(a >= 1 ? 1 : 2)).replace(/\.?0+$/, '') || '0';
+}
+
+/** Převod hex/rgb barvy z CSS na rgba() – canvas neumí alpha v hex3. */
+function hexToRgba(color, alpha) {
+  const c = String(color).trim();
+  if (c.charAt(0) === '#') {
+    let hex = c.slice(1);
+    if (hex.length === 3) {
+      hex = hex.charAt(0) + hex.charAt(0) + hex.charAt(1) + hex.charAt(1) + hex.charAt(2) + hex.charAt(2);
+    }
+    const num = parseInt(hex, 16);
+    return 'rgba(' + ((num >> 16) & 255) + ',' + ((num >> 8) & 255) + ',' + (num & 255) + ',' + alpha + ')';
+  }
+  if (c.indexOf('rgb') === 0) {
+    const parts = c.replace(/[^0-9.,]/g, '').split(',').map(parseFloat);
+    return 'rgba(' + (parts[0] || 0) + ',' + (parts[1] || 0) + ',' + (parts[2] || 0) + ',' + alpha + ')';
+  }
+  return c;
+}
+
+/* ==========================================================================
+   ODDÍL 12 — PRAHOVÉ GRAFY (malé multiplicity, každý z jedné osy)
+   Dva grafy nad sebou místo jednoho dual-axis grafu – dvě měření
+   se stejnou jednotkou se dělí o jednu osu, dvě různé jednotky nikdy.
+   ========================================================================== */
+
+const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+
+/**
+ * @param {HTMLCanvasElement} canvas
+ * @param {HTMLElement} tipEl
+ * @param {object} o  {pick(store,i)->number, unit, refValue, refLabel,
+ *                     symmetric, deadband}
+ */
+function drawSeriesChart(canvas, tipEl, o) {
+  const c = prepCanvas(canvas);
+  const ctx = c.ctx;
+  const surface = cssVar('--surface-1');
+  ctx.fillStyle = surface;
+  ctx.fillRect(0, 0, c.w, c.h);
+
+  const list = activeSensors();
+  const win = state.config.chartWindow;
+  const padL = 42, padR = 54, padT = 10, padB = 24;
+  const plotW = c.w - padL - padR;
+  const plotH = c.h - padT - padB;
+
+  /* časový rozsah */
+  let lastT = 0;
+  list.forEach(function (s) { if (s.store.n) { lastT = Math.max(lastT, s.store.t[s.store.n - 1]); } });
+  const xMax = Math.max(lastT, win > 0 ? win * 1000 : 0, 1000);
+  const xMin = (win > 0) ? Math.max(0, xMax - win * 1000) : 0;
+
+  /* rozsah osy y */
+  let yMax = 0;
+  list.forEach(function (s) {
+    const st = s.store;
+    if (!st.n) { return; }
+    const from = st.indexAtOrAfter(xMin);
+    for (let i = from; i < st.n; i++) {
+      const v = Math.abs(o.pick(st, i));
+      if (isFinite(v) && v > yMax) { yMax = v; }
+    }
+  });
+  if (isFinite(o.refValue)) { yMax = Math.max(yMax, o.refValue * 1.25); }
+  if (o.symmetric) { yMax = Math.max(yMax, (o.deadband || 0) * 3, 0.5); }
+  yMax = niceStep(yMax / 2.2) * 3 || 1;
+  const yMin = o.symmetric ? -yMax : 0;
+
+  const X = function (tMs) { return padL + ((tMs - xMin) / Math.max(1, xMax - xMin)) * plotW; };
+  const Yv = function (v) { return padT + (1 - (v - yMin) / (yMax - yMin)) * plotH; };
+
+  /* --- mřížka a popisky os ------------------------------------------- */
+  const yStep = niceStep((yMax - yMin) / 4);
+  ctx.lineWidth = 1;
+  ctx.font = '11px ' + FONT;
+  ctx.textBaseline = 'middle';
+  for (let v = Math.ceil(yMin / yStep) * yStep; v <= yMax + 1e-9; v += yStep) {
+    const y = Yv(v);
+    ctx.strokeStyle = (o.symmetric && Math.abs(v) < 1e-9) ? cssVar('--axis') : cssVar('--grid');
+    ctx.beginPath();
+    ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y);
+    ctx.stroke();
+    ctx.fillStyle = cssVar('--text-muted');
+    ctx.textAlign = 'right';
+    ctx.fillText(fmtTick(v), padL - 6, y);
+  }
+  const tStepSec = niceStep(((xMax - xMin) / 1000) / 5);
+  const tStart = Math.ceil(xMin / 1000 / tStepSec) * tStepSec;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  for (let s0 = tStart; s0 * 1000 <= xMax + 1e-9; s0 += tStepSec) {
+    const x = X(s0 * 1000);
+    ctx.strokeStyle = cssVar('--grid');
+    ctx.beginPath();
+    ctx.moveTo(x, padT); ctx.lineTo(x, padT + plotH);
+    ctx.stroke();
+    ctx.fillStyle = cssVar('--text-muted');
+    ctx.fillText(s0.toFixed(tStepSec < 1 ? 1 : 0), x, padT + plotH + 5);
+  }
+  ctx.fillStyle = cssVar('--text-muted');
+  ctx.textAlign = 'right';
+  ctx.fillText('čas [s]', padL + plotW, padT + plotH + 5);
+
+  /* --- pásmo mrtvého pásma a nulová / referenční přímka ---------------- */
+  if (o.deadband > 0) {
+    ctx.fillStyle = hexToRgba(cssVar('--div-mid'), 0.75);
+    ctx.fillRect(padL, Yv(o.deadband), plotW, Yv(-o.deadband) - Yv(o.deadband));
+  }
+  if (isFinite(o.refValue)) {
+    ctx.strokeStyle = cssVar('--status-good');
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(padL, Yv(o.refValue)); ctx.lineTo(padL + plotW, Yv(o.refValue));
+    ctx.stroke();
+    if (!o.symmetric) {
+      ctx.fillStyle = statusGoodColor();
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.font = 'bold 11px ' + FONT;
+      ctx.fillText(o.refLabel || '', padL + plotW + 4, Yv(o.refValue) + 4);
+    }
+  }
+
+  /* --- series ---------------------------------------------------------- */
+  const ends = [];
+  list.forEach(function (s) {
+    const st = s.store;
+    if (st.n < 2) { return; }
+    const from = Math.max(0, st.indexAtOrAfter(xMin) - 1);
+    ctx.strokeStyle = sensorColor(s);
+    ctx.lineWidth = 2;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    let started = false, lastX = 0, lastY = 0, lastV = NaN;
+    for (let i = from; i < st.n; i++) {
+      const v = o.pick(st, i);
+      if (!isFinite(v)) { continue; }
+      const x = X(st.t[i]), y = Yv(clamp(v, yMin - (yMax - yMin), yMax + (yMax - yMin)));
+      if (!started) { ctx.moveTo(x, y); started = true; }
+      else { ctx.lineTo(x, y); }
+      /* přerušit čáru při výpadku, aby se nespojovaly dvě smyčky */
+      if (i + 1 < st.n && (st.t[i + 1] - st.t[i]) / 1000 > GAP_SECONDS) {
+        ctx.stroke(); ctx.beginPath(); started = false;
+      }
+      lastX = x; lastY = y; lastV = v;
+    }
+    ctx.stroke();
+    if (started) { ends.push({ x: lastX, y: lastY, sensor: s, v: lastV }); }
+  });
+
+  /* přímé popisky konců (textový inkoust, identitu nese barva v legendě) */
+  ctx.font = '11px ' + FONT;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ends.forEach(function (e) {
+    const label = shortLabel(e.sensor);
+    const tw = ctx.measureText(label).width;
+    const lx = Math.min(e.x + 6, c.w - tw - 4);
+    ctx.fillStyle = hexToRgba(surface, 0.85);
+    ctx.fillRect(lx - 2, e.y - 8, tw + 4, 14);
+    ctx.fillStyle = cssVar('--text-secondary');
+    ctx.fillText(label, lx, e.y);
+  });
+
+  /* --- kurzor ---------------------------------------------------------- */
+  const hover = state.pointer[o.key];
+  if (hover && hover.tMs >= xMin && hover.tMs <= xMax) {
+    const x = X(hover.tMs);
+    ctx.strokeStyle = cssVar('--axis');
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, padT); ctx.lineTo(x, padT + plotH);
+    ctx.stroke();
+    list.forEach(function (s) {
+      const st = s.store;
+      if (!st.n) { return; }
+      const i = nearestIndex(st, hover.tMs);
+      const v = o.pick(st, i);
+      if (!isFinite(v)) { return; }
+      drawMarker(ctx, X(st.t[i]), Yv(clamp(v, yMin, yMax)), 4.5, s.shape, sensorColor(s), surface);
+    });
+  }
+
+  if (list.length === 0) {
+    ctx.fillStyle = cssVar('--text-muted');
+    ctx.font = '13px ' + FONT;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('Žádná data', padL + plotW / 2, padT + plotH / 2);
+  }
+
+  /* uložení geometrie pro interaction (hover) */
+  o.geom = { padL: padL, padR: padR, padT: padT, padB: padB, plotW: plotW, plotH: plotH,
+             xMin: xMin, xMax: xMax, w: c.w, h: c.h };
+}
+
+/** Index vzorku nejblíže danému času. */
+function nearestIndex(store, tMs) {
+  const n = store.n;
+  if (n === 0) { return -1; }
+  let lo = 0, hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (store.t[mid] < tMs) { lo = mid + 1; } else { hi = mid; }
+  }
+  if (lo > 0 && Math.abs(store.t[lo - 1] - tMs) < Math.abs(store.t[lo] - tMs)) { return lo - 1; }
+  return lo;
+}
+
+/** Pomocná: barva statusu pro popisek (odděleno kvůli čitelnosti výše). */
+function statusGoodColor() { return cssVar('--status-good'); }
+
+/* ==========================================================================
+   ODDÍL 13 — VYKRESLENÍ OVLÁDACÍCH PRVKŮ (DOM)
+   ========================================================================== */
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) { e.className = cls; }
+  if (text !== undefined && text !== null) { e.textContent = text; }
+  return e;
+}
+
+function checkbox(checked, labelText, onChange) {
+  const label = el('label');
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.checked = !!checked;
+  input.addEventListener('change', function () { onChange(input.checked, input); });
+  label.appendChild(input);
+  label.appendChild(document.createTextNode(' ' + labelText));
+  return { label: label, input: input };
+}
+
+/**
+ * Karty senzorů plní tři role najednou: filtr (co se zobrazuje a počítá),
+ * legenda (barva + tvar) a tabulka živých hodnot. Žádná hodnota tedy
+ * není dostupná jen barvou – to by vyžadovalo měřítko přístupnosti.
+ */
+function renderSensorCards() {
+  const box = dom.sensorList;
+  box.innerHTML = '';
+  dom.noSensors.hidden = state.sensors.length > 0;
+
+  state.sensors.forEach(function (s) {
+    const card = el('div', 'sensor-card');
+    card.style.setProperty('--sc', sensorColor(s));
+    card.dataset.off = s.active ? '0' : '1';
+
+    /* --- hlavička ---------------------------------------------------- */
+    const head = el('div', 'sc-head');
+    const sw = el('span', 'sc-swatch');
+    const title = el('span', 'sc-title', shortLabel(s) + (s.connected ? '' : ' (odpojeno)'));
+    const del = el('button', 'sc-del', '×');
+    del.type = 'button';
+    del.title = 'Odebrat senzor';
+    del.addEventListener('click', function () { removeSensor(s.id); });
+    head.appendChild(sw);
+    head.appendChild(title);
+    head.appendChild(del);
+    card.appendChild(head);
+
+    /* --- tělo -------------------------------------------------------- */
+    const body = el('div', 'sc-body');
+
+    const line1 = el('div', 'sc-line');
+    const act = checkbox(s.active, 'zobrazovat a počítat', function (on, input) {
+      const others = state.sensors.filter(function (o) { return o.active && o.connected && o.id !== s.id; });
+      if (!on && others.length === 0) {
+        input.checked = true;                       // pojistka: poslední nelze vypnout
+        flashGuard();
+        return;
+      }
+      s.active = on;
+      renderSensorCards();
+      requestStats(true);
+    });
+    line1.appendChild(act.label);
+
+    const mountSel = document.createElement('select');
+    Object.keys(MOUNT_LABELS).forEach(function (key) {
+      const op = document.createElement('option');
+      op.value = key;
+      op.textContent = MOUNT_LABELS[key];
+      mountSel.appendChild(op);
+    });
+    mountSel.value = s.mount;
+    mountSel.setAttribute('aria-label', 'Způsob uchycení – ' + shortLabel(s));
+    mountSel.addEventListener('change', function () {
+      s.mount = mountSel.value;
+      const preset = MOUNT_PRESETS[s.mount];
+      s.swapAxes = preset.swapAxes;
+      s.invertML = preset.invertML;
+      s.invertAP = preset.invertAP;
+      renderSensorCards();
+      requestStats(true);
+    });
+    line1.appendChild(mountSel);
+    body.appendChild(line1);
+
+    const line2 = el('div', 'sc-line');
+    const opts = el('div', 'row tight');
+    opts.appendChild(checkbox(s.swapAxes, 'prohodit osy', function (on) {
+      s.swapAxes = on; renderSensorCards(); requestStats(true);
+    }).label);
+    opts.appendChild(checkbox(s.invertML, 'ML přehodit', function (on) {
+      s.invertML = on; renderSensorCards(); requestStats(true);
+    }).label);
+    opts.appendChild(checkbox(s.invertAP, 'AP přehodit', function (on) {
+      s.invertAP = on; renderSensorCards(); requestStats(true);
+    }).label);
+    line2.appendChild(opts);
+    body.appendChild(line2);
+
+    body.appendChild(el('div', 'sc-map', mappingLabel(s)));
+
+    const meta = el('div', 'sc-meta');
+    const bits = [];
+    if (s.info && s.info.device) { bits.push(s.info.device); }
+    if (s.info && s.info.imu) { bits.push(s.info.imu); }
+    if (s.info && s.info.sample_rate_hz) { bits.push(s.info.sample_rate_hz + ' Hz'); }
+    if (s.info && s.info.gravity_axis) { bits.push('osa g: ' + s.info.gravity_axis); }
+    if (s.usbIds && s.usbIds.usbVendorId !== undefined) {
+      bits.push('VID ' + s.usbIds.usbVendorId.toString(16) + '/PID ' +
+        (s.usbIds.usbProductId ? s.usbIds.usbProductId.toString(16) : '?'));
+    }
+    bits.push(s.kind === 'sim' ? 'simulátor' : 'USB');
+    meta.textContent = bits.join(' · ');
+    body.appendChild(meta);
+
+    const diag = el('div', 'sc-meta');
+    body.appendChild(diag);
+
+    const vals = el('div', 'sc-vals');
+    const chipML = el('span', 'mini', 'ML —');
+    const chipAP = el('span', 'mini', 'AP —');
+    const chipR = el('span', 'mini', 'r —');
+    const chipZone = el('span', 'mini', '—');
+    [chipML, chipAP, chipR, chipZone].forEach(function (chip) { vals.appendChild(chip); });
+    body.appendChild(vals);
+
+    card.appendChild(body);
+    box.appendChild(card);
+
+    s._els = { diag: diag, ml: chipML, ap: chipAP, r: chipR, zone: chipZone };
+  });
+
+  updateActiveInfo();
+  updateLiveChips();
+}
+
+/** Zpráva o počtu aktivních senzorů + varování nad 3 kategorie v terči. */
+function updateActiveInfo() {
+  const act = activeSensors();
+  dom.activeInfo.textContent = act.length + ' aktivní' +
+    (state.sensors.length ? ' / ' + state.sensors.length + ' připojeno' : '');
+  dom.advisoryMany.hidden = act.length <= 3;
+}
+
+let guardTimer = 0;
+function flashGuard() {
+  dom.guardMsg.hidden = false;
+  clearTimeout(guardTimer);
+  guardTimer = setTimeout(function () { dom.guardMsg.hidden = true; }, 2600);
+}
+
+/** Obnovení živých ukazatelů v kartách (bez překreslení celých karet). */
+function updateLiveChips() {
+  const R = state.config.targetRadius;
+  state.sensors.forEach(function (s) {
+    if (!s._els) { return; }
+    const l = s.live;
+    const st = s._els;
+    if (l) {
+      st.ml.textContent = 'ML ' + fmt(l.ml, 2) + '°';
+      st.ap.textContent = 'AP ' + fmt(l.ap, 2) + '°';
+      const r = Math.sqrt(l.ml * l.ml + l.ap * l.ap);
+      st.r.textContent = 'r ' + fmt(r, 2) + '°';
+      const inside = r <= R;
+      st.zone.textContent = inside ? '✓ v zóně' : '✗ mimo zónu';
+      st.zone.style.color = inside ? cssVar('--status-good') : cssVar('--status-critical');
+    } else {
+      st.ml.textContent = 'ML —';
+      st.ap.textContent = 'AP —';
+      st.r.textContent = 'r —';
+      st.zone.textContent = s.connected ? 'čekám data' : 'odpojeno';
+      st.zone.style.color = '';
+    }
+    const rate = measureRate(s);
+    st.diag.textContent = 'vzorků: ' + fmtInt(s.store.n) +
+      ' · řádků: ' + fmtInt(s.lines) +
+      (s.parseErrors ? ' · chyb parsování: ' + fmtInt(s.parseErrors) : '') +
+      (rate ? ' · ' + rate.toFixed(1) + ' Hz' : '') +
+      ' · offset (ML, AP): ' + fmt(s.offML, 2) + ', ' + fmt(s.offAP, 2) + '°';
+  });
+}
+
+/** Skutečná přijatá frekvence spočítaná z posledních ~200 vzorků záznamu. */
+function measureRate(sensor) {
+  const st = sensor.store;
+  if (st.n < 10) { return 0; }
+  const i1 = st.n - 1;
+  const i0 = Math.max(0, st.n - 200);
+  const dt = (st.t[i1] - st.t[i0]) / 1000;
+  return dt > 0 ? (i1 - i0) / dt : 0;
+}
+
+/* --------------------------- živý panel u terče --------------------------- */
+
+function renderLiveBox() {
+  const box = dom.liveBox;
+  box.innerHTML = '';
+  const list = activeSensors();
+  const R = state.config.targetRadius;
+
+  if (list.length === 0) {
+    box.appendChild(el('p', 'hint', 'Žádný aktivní senzor.'));
+    return;
+  }
+  list.forEach(function (s) {
+    const wrap = el('div');
+    wrap.style.marginBottom = '10px';
+    const head = el('div', 'sc-line');
+    const name = el('span');
+    const sw = el('span', 'sc-swatch');
+    sw.style.setProperty('--sc', sensorColor(s));
+    sw.style.display = 'inline-block';
+    name.appendChild(sw);
+    name.appendChild(document.createTextNode(' ' + shortLabel(s)));
+    head.appendChild(name);
+    const l = s.live || lastStored(s);
+    if (!l) {
+      head.appendChild(el('span', 'mini', '—'));
+    } else {
+      const r = Math.sqrt(l.ml * l.ml + l.ap * l.ap);
+      const inside = r <= R;
+      const tag = el('span', 'tag ' + (inside ? 'good' : 'warn'), inside ? '✓ V ZÓNĚ' : '✗ MIMO ZÓNU');
+      tag.style.color = inside ? cssVar('--status-good') : cssVar('--status-serious');
+      head.appendChild(tag);
+    }
+    wrap.appendChild(head);
+
+    const chips = el('div', 'sc-vals');
+    chips.style.marginTop = '4px';
+    chips.appendChild(el('span', 'mini', 'ML ' + (l ? fmt(l.ml, 2) : '—') + '°'));
+    chips.appendChild(el('span', 'mini', 'AP ' + (l ? fmt(l.ap, 2) : '—') + '°'));
+    chips.appendChild(el('span', 'mini', 'r ' + (l ? fmt(Math.sqrt(l.ml * l.ml + l.ap * l.ap), 2) : '—') + '°'));
+    wrap.appendChild(chips);
+    box.appendChild(wrap);
+  });
+}
+
+/* ------------------------- ukazatel laterální symetrie --------------------- */
+
+function renderSymmetry(aggregated) {
+  const agg = aggregated || {};
+  const thr = state.config.symThreshold;
+  const v = (agg.sideObj) ? agg.sideObj : sideVerdict(agg.pctLeft, agg.pctRight, thr);
+
+  /* Rozdil pR − pL mapped na polohu ukazatele (50 % = střed). */
+  const diff = isFinite(v.diff) ? v.diff : 0;
+  const pos = 50 + clamp(diff / 2, -48, 48);
+  dom.symMarker.style.left = pos.toFixed(1) + '%';
+
+  const icon = v.side > 0 ? '▶' : (v.side < 0 ? '◀' : '●');
+  dom.symVerdict.innerHTML = '';
+  dom.symVerdict.appendChild(el('span', 'ico', icon));
+  dom.symVerdict.appendChild(document.createTextNode(v.text));
+  dom.symVerdict.style.color = v.side === 0 ? cssVar('--status-good') : cssVar('--status-serious');
+
+  dom.symDetail.textContent =
+    'Vlevo ' + fmt(agg.pctLeft, 1) + ' % · Vpravo ' + fmt(agg.pctRight, 1) + ' % · ' +
+    'rozdíl ' + (isFinite(v.diff) ? (v.diff >= 0 ? '+' : '') + fmt(v.diff, 1) + ' b' : '—') +
+    ' · práh ±' + thr + ' % · průměrný ML posun ' + fmt(agg.meanML, 3) + '°';
+}
+
+/* ------------------------------ tabulka statistik -------------------------- */
+
+function renderGroupToggles() {
+  const box = dom.groupToggles;
+  box.innerHTML = '';
+  STAT_GROUPS.forEach(function (g) {
+    const c = checkbox(state.config.groups[g.id], g.title, function (on) {
+      state.config.groups[g.id] = on;
+      renderStatsTable();
+    });
+    box.appendChild(c.label);
+  });
+}
+
+function renderStatsTable() {
+  const data = state.stats;
+  const head = dom.statsHead;
+  const bodyEl = dom.statsBody;
+
+  while (head.childNodes.length > 1) { head.removeChild(head.lastChild); }
+  bodyEl.innerHTML = '';
+
+  const rows = data ? data.rows : [];
+  const list = rows.map(function (r) { return r.sensor; });
+
+  list.forEach(function (s) {
+    const th = el('th', null, shortLabel(s));
+    th.style.color = sensorColor(s);
+    head.appendChild(th);
+  });
+  head.appendChild(el('th', 'mean', 'Průměr'));
+
+  const enabled = STAT_GROUPS.filter(function (g) { return state.config.groups[g.id]; });
+  dom.statsNote.hidden = enabled.length > 0;
+
+  if (rows.length === 0) {
+    const tr = el('tr');
+    const td = el('td', null, 'Zatím žádná data – připoj senzor a spusť záznam.');
+    td.colSpan = list.length + 2;
+    td.style.textAlign = 'left';
+    td.style.color = cssVar('--text-muted');
+    tr.appendChild(td);
+    bodyEl.appendChild(tr);
+    dom.statsInfo.textContent = '—';
+    return;
+  }
+
+  enabled.forEach(function (g) {
+    const gr = el('tr', 'group-head');
+    const gh = el('th', null, g.title);
+    gh.colSpan = list.length + 2;
+    gr.appendChild(gh);
+    bodyEl.appendChild(gr);
+
+    g.metrics.forEach(function (m) {
+      const tr = el('tr');
+      const th = el('th');
+      th.appendChild(document.createTextNode(m.label));
+      if (m.unit) {
+        th.appendChild(el('span', 'hint', ' [' + m.unit + ']'));
+      }
+      if (m.live) {
+        th.appendChild(document.createTextNode(' '));
+        th.appendChild(el('span', 'tag', 'živé'));
+      }
+      tr.appendChild(th);
+
+      list.forEach(function (s, idx) {
+        const st = rows[idx] ? rows[idx].stats : null;
+        const cell = el('td');
+        const v = metricValue(s, m, st);
+        cell.textContent = m.text ? String(v) : fmt(v, m.dec);
+        if (m.live) { cell.className = 'num-live'; }
+        tr.appendChild(cell);
+      });
+
+      const meanCell = el('td', 'mean');
+      if (m.key === 'side') {
+        meanCell.textContent = data.aggregated.side;
+      } else {
+        meanCell.textContent = fmt(data.aggregated[m.key], m.dec);
+      }
+      tr.appendChild(meanCell);
+
+      bodyEl.appendChild(tr);
+    });
+  });
+
+  const m = data.meta;
+  dom.statsInfo.textContent = list.length + ' senzorů · ' + fmtInt(m.totalSamples) +
+    ' vzorků · délka ' + fmt(m.durationS, 1) + ' s · cíl ' + fmt(m.radius, 1) + '°';
+}
+
+/* ==========================================================================
+   ODDÍL 14 — ČASOVÁNÍ
+   Terč a grafy: ~30 Hz (plynulý biofeedback).
+   Statistiky: 4 Hz – jsou dražší a člověk je stihne přečíst i pomaleji.
+   ========================================================================== */
+
+let statsDirty = true;
+let statsLastRun = 0;
+
+function requestStats(force) {
+  if (force) { runStats(); return; }
+  statsDirty = true;
+}
+
+function runStats() {
+  state.stats = buildStats();
+  renderStatsTable();
+  renderSymmetry(state.stats.aggregated);
+  statsLastRun = performance.now();
+  statsDirty = false;
+}
+
+const chartROpts = {
+  key: 'chartR',
+  pick: function (st, i) { return Math.sqrt(st.ml[i] * st.ml[i] + st.ap[i] * st.ap[i]); },
+  unit: '°',
+  refValue: 4,
+  refLabel: 'cíl',
+  symmetric: false,
+  deadband: 0,
+  geom: null
+};
+
+const chartMLOpts = {
+  key: 'chartML',
+  pick: function (st, i) { return st.ml[i]; },
+  unit: '°',
+  refValue: NaN,
+  symmetric: true,
+  deadband: 0.1,
+  geom: null
+};
+
+function drawCharts() {
+  chartROpts.refValue = state.config.targetRadius;
+  chartROpts.refLabel = 'cíl ' + state.config.targetRadius.toFixed(1) + '°';
+  chartMLOpts.deadband = state.config.mlDeadband;
+  drawSeriesChart(dom.chartR, dom.tipR, chartROpts);
+  drawSeriesChart(dom.chartML, dom.tipML, chartMLOpts);
+}
+
+let frameLast = 0;
+function frame(ts) {
+  if (ts - frameLast >= 33) {
+    frameLast = ts;
+    try {
+      drawTarget();
+      drawCharts();
+    } catch (e) {
+      console.error('Kreslení:', e);
+    }
+  }
+  requestAnimationFrame(frame);
+}
+
+function tick() {
+  /* hlídače a hodiny */
+  try {
+    pumpCalibration();
+
+    if (state.recording) {
+      state.elapsedMs = performance.now() - state.recStart;
+    }
+    dom.clock.textContent = fmtClock(state.elapsedMs / 1000);
+    dom.recState.textContent = state.recording ? 'Záznam běží' : 'Záznam zastaven';
+    dom.recState.className = 'chip ' + (state.recording ? 'state-run' : 'state-stop');
+
+    let totalRate = 0;
+    activeSensors().forEach(function (s) { totalRate += measureRate(s); });
+    if (totalRate > 0) {
+      dom.rateChip.textContent = totalRate.toFixed(1) + ' Hz přijato';
+    }
+    dom.sampleCount.textContent = 'Vzorky v záznamu: ' + fmtInt(totalSamples()) +
+      ' / ' + activeSensors().length + ' aktivních senzorů';
+
+    updateLiveChips();
+    renderLiveBox();
+
+    if (statsDirty || (performance.now() - statsLastRun) > 250) {
+      runStats();
+    }
+  } catch (e) {
+    console.error('Tick:', e);
+  }
+}
+
+/* ==========================================================================
+   ODDÍL 15 — INTERAKCE S CANVASEM (tooltipy)
+   ========================================================================== */
+
+function placeTip(tipEl, hostCanvas, x, y) {
+  const rect = hostCanvas.getBoundingClientRect();
+  tipEl.classList.add('on');
+  const tw = tipEl.offsetWidth || 150;
+  let left = x + 12, top = y + 12;
+  if (left + tw > rect.width) { left = Math.max(4, x - tw - 12); }
+  if (top + (tipEl.offsetHeight || 60) > rect.height) { top = Math.max(4, y - (tipEl.offsetHeight || 60) - 12); }
+  tipEl.style.left = left + 'px';
+  tipEl.style.top = top + 'px';
+}
+
+function hideTip(tipEl) { tipEl.classList.remove('on'); }
+
+function bindTargetHover() {
+  dom.target.addEventListener('mousemove', function (ev) {
+    const rect = dom.target.getBoundingClientRect();
+    const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+    const marks = state.pointer.target || [];
+    let best = null, bestD = 24 * 24;                      // ~24px zásahová plocha
+    marks.forEach(function (m) {
+      const d = (m.x - x) * (m.x - x) + (m.y - y) * (m.y - y);
+      if (d < bestD) { bestD = d; best = m; }
+    });
+    if (!best) { hideTip(dom.tipTarget); return; }
+    const s = best.sensor;
+    const l = s.live || lastStored(s);
+    const inside = best.r <= state.config.targetRadius;
+    dom.tipTarget.innerHTML = '';
+    const h = el('div', 'tip-h', shortLabel(s));
+    dom.tipTarget.appendChild(h);
+    const rows = [
+      ['ML', fmt(l.ml, 3) + '°'],
+      ['AP', fmt(l.ap, 3) + '°'],
+      ['radiální', fmt(best.r, 3) + '°'],
+      ['zóna R=' + state.config.targetRadius.toFixed(1) + '°', inside ? '✓ uvnitř' : '✗ vně'],
+      ['mapování', mappingLabel(s)]
+    ];
+    rows.forEach(function (r) {
+      const line = el('div', 'tip-r');
+      const sw = el('span', 'tip-sw');
+      sw.style.background = sensorColor(s);
+      line.appendChild(sw);
+      line.appendChild(document.createTextNode(r[0] + ': ' + r[1]));
+      dom.tipTarget.appendChild(line);
+    });
+    placeTip(dom.tipTarget, dom.target, x, y);
+  });
+  dom.target.addEventListener('mouseleave', function () { hideTip(dom.tipTarget); });
+}
+
+function bindChartHover(canvas, tipEl, key, opts) {
+  canvas.addEventListener('mousemove', function (ev) {
+    const g = opts.geom;
+    if (!g) { return; }
+    const rect = canvas.getBoundingClientRect();
+    const x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+    if (x < g.padL || x > g.padL + g.plotW || y < g.padT || y > g.padT + g.plotH) {
+      state.pointer[key] = null;
+      hideTip(tipEl);
+      return;
+    }
+    const tMs = g.xMin + ((x - g.padL) / g.plotW) * (g.xMax - g.xMin);
+    state.pointer[key] = { tMs: tMs };
+
+    tipEl.innerHTML = '';
+    tipEl.appendChild(el('div', 'tip-h', 't = ' + (tMs / 1000).toFixed(2) + ' s'));
+    activeSensors().forEach(function (s) {
+      const st = s.store;
+      if (!st.n) { return; }
+      const i = nearestIndex(st, tMs);
+      if (i < 0) { return; }
+      const line = el('div', 'tip-r');
+      const sw = el('span', 'tip-sw');
+      sw.style.background = sensorColor(s);
+      line.appendChild(sw);
+      line.appendChild(document.createTextNode(shortLabel(s) + ': ' + fmt(opts.pick(st, i), 3) + '°'));
+      tipEl.appendChild(line);
+    });
+    placeTip(tipEl, canvas, x, y);
+  });
+  canvas.addEventListener('mouseleave', function () {
+    state.pointer[key] = null;
+    hideTip(tipEl);
+  });
+}
+
+/* ==========================================================================
+   ODDÍL 16 — OVLÁDÁNÍ ZÁZNAMU
+   ========================================================================== */
+
+function toggleRecording() {
+  if (!state.recording) {
+    if (activeSensors().length === 0) {
+      toast('Nejprve připoj senzor nebo spusť simulátor.', 'err');
+      return;
+    }
+    state.recording = true;
+    state.recStart = performance.now();
+    dom.btnRecord.textContent = 'Zastavit záznam';
+    toast('Záznam spuštěn. Pozor: navazuje na existující data – pro nový pokus nejprve „Vymazat data“.', 'ok');
+  } else {
+    state.recording = false;
+    dom.btnRecord.textContent = 'Spustit záznam';
+    toast('Záznam zastaven (' + fmtClock(state.elapsedMs / 1000) + ', ' + fmtInt(totalSamples()) + ' vzorků).');
+  }
+  requestStats(true);
+}
+
+function clearData() {
+  state.sensors.forEach(function (s) {
+    s.store.clear();
+    s.lines = 0;
+    s.parseErrors = 0;
+  });
+  state.recording = false;
+  state.elapsedMs = 0;
+  state.recStart = performance.now();
+  dom.btnRecord.textContent = 'Spustit záznam';
+  toast('Data vymazána – připraveno nový pokus.');
+  requestStats(true);
+}
+
+/* ==========================================================================
+   ODDÍL 17 — EXPORT
+   ========================================================================== */
+
+/** CSV buňka: číslo s tečkou, prázdné hodnoty jako prázdné pole. */
+function csvNum(v, dec) {
+  if (typeof v !== 'number' || !isFinite(v)) { return ''; }
+  return v.toFixed(dec === undefined ? 4 : dec);
+}
+
+/** Text v CSV obalen uvozovkami, pokud obsahuje oddělovač. */
+function csvStr(text) {
+  const s = String(text === undefined || text === null ? '' : text);
+  return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+/**
+ * Surová data všech senzorů do JEDNOHO souboru.
+ * Čistá data bez komentářů – hlavička je první řádek, ať soubor
+ * čte excel, pandas i R bez úprav.
+ */
+function exportRawCsv() {
+  const list = state.sensors.filter(function (s) { return s.store.n > 0; });
+  if (list.length === 0) {
+    toast('Není co exportovat – žádná uložená data.', 'err');
+    return;
+  }
+  const header = ['sensor_id', 'sensor_label', 'source', 'mount', 'mapping',
+    'offset_ml_deg', 'offset_ap_deg', 't_session_ms', 't_device_ms',
+    'roll_deg', 'pitch_deg', 'ax_g', 'ay_g', 'az_g', 'gx_deg_s', 'gy_deg_s', 'gz_deg_s',
+    'ml_deg', 'ap_deg', 'radius_deg', 'in_target_zone'];
+
+  const out = [header.join(',')];
+  let rows = 0;
+  list.forEach(function (s) {
+    const st = s.store;
+    for (let i = 0; i < st.n; i++) {
+      const r = Math.sqrt(st.ml[i] * st.ml[i] + st.ap[i] * st.ap[i]);
+      out.push([
+        s.id, csvStr(s.label), s.kind, s.mount, csvStr(mappingLabel(s)),
+        csvNum(s.offML), csvNum(s.offAP),
+        csvNum(st.t[i], 1), csvNum(st.tdev[i], 1),
+        csvNum(st.roll[i], 3), csvNum(st.pitch[i], 3),
+        csvNum(st.ax[i]), csvNum(st.ay[i]), csvNum(st.az[i]),
+        csvNum(st.gx[i], 3), csvNum(st.gy[i], 3), csvNum(st.gz[i], 3),
+        csvNum(st.ml[i], 4), csvNum(st.ap[i], 4), csvNum(r, 4),
+        r <= state.config.targetRadius ? 1 : 0
+      ].join(','));
+      rows++;
+    }
+  });
+
+  const name = 'imu-data_' + fileStamp() + '.csv';
+  download(name, out.join('\r\n') + '\r\n', 'text/csv');
+  toast('Export ' + fmtInt(rows) + ' řádků (' + list.length + ' senzorů) → ' + name, 'ok');
+}
+
+/**
+ * Strukturovaný přehled pro JSON i CSV. Vrací pouze zaškrtnuté skupiny.
+ */
+function buildSummary() {
+  const data = state.stats || buildStats();
+  const groups = STAT_GROUPS.filter(function (g) { return state.config.groups[g.id]; });
+  const enabledKeys = {};
+  groups.forEach(function (g) { g.metrics.forEach(function (m) { enabledKeys[m.key] = m; }); });
+
+  const sensors = data.rows.map(function (r) {
+    const stats = {};
+    Object.keys(enabledKeys).forEach(function (key) {
+      stats[key] = metricValue(r.sensor, enabledKeys[key], r.stats);
+    });
+    return {
+      id: r.sensor.id,
+      label: r.sensor.label,
+      source: r.sensor.kind,
+      mount: r.sensor.mount,
+      mapping: mappingLabel(r.sensor),
+      offsetMLdeg: r.sensor.offML,
+      offsetAPdeg: r.sensor.offAP,
+      samples: r.sensor.store.n,
+      durationS: r.stats ? r.stats.durationS : NaN,
+      effectiveDurationS: r.stats ? r.stats.effDurationS : NaN,
+      gaps: r.stats ? r.stats.gaps : 0,
+      smoothingWindowSamples: r.stats ? r.stats.windowSamples : 0,
+      stats: stats
+    };
+  });
+
+  const aggregated = {};
+  Object.keys(enabledKeys).forEach(function (key) {
+    aggregated[key] = data.aggregated[key];
+  });
+
+  return {
+    meta: {
+      app: 'IMU Biofeedback 1.0',
+      protocol: 'timestamp_ms,roll,pitch,ax,ay,az,gx,gy,gz @ 115200 Bd',
+      generated: new Date().toISOString(),
+      hardware: 'M5StickC Plus2 / MPU6886',
+      filter: 'komplementární, alpha=0.96, fc=0.332 Hz při 50 Hz',
+      activeSensors: data.meta.activeCount,
+      totalSamples: data.meta.totalSamples,
+      sessionDurationS: data.meta.durationS,
+      recording: data.meta.recording
+    },
+    settings: {
+      targetRadiusDeg: state.config.targetRadius,
+      symmetryThresholdPctPoints: state.config.symThreshold,
+      mlDeadbandDeg: state.config.mlDeadband,
+      velocitySmoothingMs: state.config.smoothMs,
+      groupsIncluded: groups.map(function (g) { return g.id + ' ' + g.title; })
+    },
+    metricCatalog: groups.map(function (g) {
+      return {
+        id: g.id, title: g.title,
+        metrics: g.metrics.map(function (m) {
+          return { key: m.key, label: m.label, unit: m.unit, live: !!m.live };
+        })
+      };
+    }),
+    sensors: sensors,
+    aggregated: aggregated
+  };
+}
+
+function exportSummaryJson() {
+  const name = 'imu-statistiky_' + fileStamp() + '.json';
+  download(name, JSON.stringify(buildSummary(), null, 2), 'application/json');
+  toast('Export statistik → ' + name, 'ok');
+}
+
+/**
+ * Souhrn statistik v tidy (dlouhém) formátu: jeden řádek = jeden ukazatel
+ * pro jeden senzor (nebo pro agregát). Z takového souboru se dělá rešerše
+ * i kontingenční tabulka – v Excelu i v pandas.
+ */
+function exportSummaryCsv() {
+  const s = buildSummary();
+  const lines = [];
+  Object.keys(s.meta).forEach(function (k) { lines.push('# ' + k + '=' + s.meta[k]); });
+  Object.keys(s.settings).forEach(function (k) {
+    if (k !== 'groupsIncluded') { lines.push('# ' + k + '=' + s.settings[k]); }
+  });
+  lines.push('# statistické_skupiny=' + s.settings.groupsIncluded.join(' | '));
+  lines.push(['scope', 'sensor_id', 'sensor_label', 'source', 'mount', 'mapping',
+    'samples', 'group_id', 'metric_key', 'metric_label', 'unit', 'value'].join(','));
+
+  function emit(scope, ent, g, m, value) {
+    lines.push([
+      scope,
+      ent ? ent.id : '',
+      csvStr(ent ? ent.label : 'průměr aktivních senzorů'),
+      ent ? ent.source : '',
+      ent ? ent.mount : '',
+      csvStr(ent ? ent.mapping : ''),
+      ent ? ent.samples : s.meta.totalSamples,
+      g.id, m.key, csvStr(m.label), csvStr(m.unit),
+      (typeof value === 'number') ? csvNum(value, typeof m.dec === 'number' ? m.dec : 4) : csvStr(value)
+    ].join(','));
+  }
+
+  const catalog = {};
+  STAT_GROUPS.forEach(function (g) {
+    if (!state.config.groups[g.id]) { return; }
+    catalog[g.id] = g;
+    g.metrics.forEach(function (m) {
+      emit('aggregated', null, g, m, s.aggregated[m.key]);
+    });
+  });
+  s.sensors.forEach(function (ent) {
+    Object.keys(catalog).forEach(function (gid) {
+      catalog[gid].metrics.forEach(function (m) {
+        emit('sensor', ent, catalog[gid], m, ent.stats[m.key]);
+      });
+    });
+  });
+
+  const name = 'imu-statistiky_' + fileStamp() + '.csv';
+  download(name, lines.join('\r\n') + '\r\n', 'text/csv');
+  toast('Export statistik → ' + name, 'ok');
+}
+
+/* ==========================================================================
+   ODDÍL 18 — SELFTEST
+   Dvě části: (A) known-answer test statistik na analyticky řešitelných
+   datech, (B) end-to-end test přes simulátor včetně parseru protokolu.
+   Spouští se tlačítkem „Test“, parametrem ?selftest=1 a hláškou
+   v konzoli – díky tomu jej lze nechat proběhnout headless prohlížečem.
+   ========================================================================== */
+
+function startSelfTest() {
+  const results = [];
+  function check(name, ok, detail) {
+    results.push({ name: name, ok: !!ok, detail: detail === undefined ? '' : String(detail) });
+  }
+
+  /* ---------- A) known-answer test -------------------------------- ---- */
+  /* ml = 0..99, ap = 0, přesně 20 ms – vše lze spočítat ručně:
+     RMS = sqrt(328350/100) = 57,30…, dráha = 99°, meanSpeed = 50°/s,
+     populační variance = 833,25 (výběrová = 841,667), det = 0
+     ⇒ plocha elipsy = 0, jerk = 0.                                     */
+  const probe = new SampleStore(256);
+  for (let i = 0; i < 100; i++) {
+    probe.push({
+      t: i * 20, tdev: i * 20, ml: i, ap: 0, roll: i, pitch: 0,
+      ax: 0, ay: 0, az: 1, gx: 0, gy: 0, gz: 0
+    });
+  }
+  const probeCfg = { targetRadius: 50, mlDeadband: 0.1, smoothMs: 100, symThreshold: 5 };
+  const a = computeStats(probe, probeCfg);
+
+  check('A1 doba trvání 1,98 s', a && Math.abs(a.durationS - 1.98) < 1e-9, a && a.durationS);
+  check('A2 RMS ML = sqrt(3283,5)', a && Math.abs(a.rmsML - Math.sqrt(3283.5)) < 1e-6, a && a.rmsML);
+  check('A3 RMS celková = RMS ML (ap=0)', a && Math.abs(a.rmsTotal - Math.sqrt(3283.5)) < 1e-6, a && a.rmsTotal);
+  check('A4 průměrná radiální = 49,5', a && Math.abs(a.meanRadius - 49.5) < 1e-9, a && a.meanRadius);
+  check('A5 dráha = 99°', a && Math.abs(a.path - 99) < 1e-6, a && a.path);
+  check('A6 střední rychlost = 50 °/s', a && Math.abs(a.meanSpeed - 50) < 1e-9, a && a.meanSpeed);
+  check('A7 maximální rychlost = 50 °/s', a && Math.abs(a.peakSpeed - 50) < 1e-6, a && a.peakSpeed);
+  check('A8 RoM ML = 99°, RoM AP = 0°', a && Math.abs(a.p2pML - 99) < 1e-9 && Math.abs(a.p2pAP) < 1e-9,
+    a && (a.p2pML + '/' + a.p2pAP));
+  check('A9 plocha 95% elipsy = 0 (degeneruje na úsečku)', a && Math.abs(a.area95) < 1e-9, a && a.area95);
+  /* Výběrová (nikoli populační) variance posloupnosti 0..99:
+     populační = (n²−1)/12 = 833,25, výběrová s n−1 ve jmenovateli
+     = 833,25 · n/(n−1) = 841,666…. Motor počítá výběrovou, proto 841,(6). */
+  const SAMPLE_VAR = 833.25 * 100 / 99;
+  check('A10 velká poloosa = sqrt(5,991·841,667)',
+    a && Math.abs(a.semiMajor - Math.sqrt(CHI2_2DOF_95 * SAMPLE_VAR)) < 1e-6, a && a.semiMajor);
+  check('A11 jerk = 0 (konstantní rychlost)', a && Math.abs(a.jerkRms) < 1e-6, a && a.jerkRms);
+  check('A12 čas v zóně = 1,0 s / 50,5 %',
+    a && Math.abs(a.timeInAbs - 1.0) < 1e-9 && Math.abs(a.timeInPct - (1 / 1.98) * 100) < 1e-9,
+    a && (a.timeInAbs + ' s / ' + a.timeInPct + ' %'));
+  check('A13 nejdelší interval v zóně = 1,0 s', a && Math.abs(a.longestRun - 1.0) < 1e-9, a && a.longestRun);
+  check('A14 lateralance 0 % / 100 %',
+    a && Math.abs(a.pctLeft) < 1e-9 && Math.abs(a.pctRight - 100) < 1e-9,
+    a && (a.pctLeft + '/' + a.pctRight));
+  check('A15 verdikt = pravá strana', a && /Prav/.test(a.side), a && a.side);
+  check('A16 soubčet L+R = 100 %', a && Math.abs(a.pctLeft + a.pctRight - 100) < 1e-9);
+
+  /* unknown → prázdné hodnoty, ne NaN v tabulce */
+  check('A17 při < 2 vzorcích vrací null', computeStats(new SampleStore(8), probeCfg) === null);
+
+  /* mapování os */
+  const fake = { swapAxes: false, invertML: false, invertAP: false, offML: 0, offAP: 0 };
+  check('A18 mapování: ML=+roll, AP=+pitch',
+    toBody(fake, 3, -2).ml === 3 && toBody(fake, 3, -2).ap === -2);
+  fake.invertML = true;
+  check('A19 mapování: ML přehozeno', toBody(fake, 3, -2).ml === -3);
+  fake.invertML = false; fake.swapAxes = true;
+  check('A20 mapování: po prohození ML=pitch', toBody(fake, 3, -2).ml === -2);
+  fake.swapAxes = false; fake.offML = 1.5;
+  check('A21 offset se odečítá', Math.abs(toBody(fake, 3, 0).ml - 1.5) < 1e-9);
+
+  /* Symetrie: práh 5 %. side = +1 vpravo, −1 vlevo, 0 symetrický;
+     rozhoduje rozdíl pctRight − pctLeft, nikoli pořadí argumentů. */
+  const v1 = sideVerdict(52, 48, 5), v2 = sideVerdict(40, 60, 5);
+  const v3 = sideVerdict(48, 52, 5), v4 = sideVerdict(60, 40, 5);
+  check('A22 rozdíl 4 b → symetrický', v1.side === 0, v1.text);
+  check('A23 60 % vpravo → pravá strana', v2.side === 1 && v2.diff === 20, v2.text);
+  check('A24 rozdíl −4 b → symetrický', v3.side === 0, v3.text);
+  check('A25 60 % vlevo → levá strana', v4.side === -1 && v4.diff === -20, v4.text);
+
+  /* ---------- B) end-to-end test přes simulátor ---------------------- ---- */
+  if (state.sim) { stopSimulator(true); }
+  state.sensors.slice().forEach(function (s) { removeSensor(s.id); });
+  clearData();
+  startSimulator();
+  if (!state.recording) { toggleRecording(); }
+
+  const simStart = performance.now();
+  const TARGET_SAMPLES = 1400;      // ~14 s_virtual u dvou senzoru
+  const LIMIT_MS = 25000;
+
+  const waiter = setInterval(function () {
+    let done = false;
+    try {
+      done = (totalSamples() >= TARGET_SAMPLES) || (performance.now() - simStart > LIMIT_MS);
+    } catch (e) { done = true; }
+    if (!done) { return; }
+    clearInterval(waiter);
+    finishSimChecks(check, results);
+  }, 100);
+}
+
+function finishSimChecks(check, results) {
+  try {
+    runStats();
+    const act = activeSensors();
+    const s0 = act[0], s1 = act[1];
+    const st0 = state.stats;
+
+    check('B1 dva simulované senzory', act.length === 2, act.length);
+    if (s0 && s1 && s0.store.n > 50 && s1.store.n > 50) {
+      const d0 = s0.store, d1 = s1.store;
+      const dur0 = (d0.t[d0.n - 1] - d0.t[0]) / 1000;
+      const rate0 = (d0.n - 1) / dur0;
+      check('B2 parser bez chyby', s0.parseErrors === 0 && s1.parseErrors === 0,
+        s0.parseErrors + '/' + s1.parseErrors);
+      check('B3 frekvence ~50 Hz', rate0 > 40 && rate0 < 60, rate0.toFixed(2) + ' Hz');
+      check('B4 metadata z #INFO přijata', !!(s0.info && s0.info.device === 'SIMULATOR'),
+        s0.info && s0.info.device);
+
+      const a0 = st0.rows.filter(function (r) { return r.sensor === s0; })[0].stats;
+      const a1 = st0.rows.filter(function (r) { return r.sensor === s1; })[0].stats;
+
+      check('B5 senzor 1 má kladný ML posun (preference vpravo)', a0.meanML > 0.3, a0.meanML.toFixed(3) + '°');
+      check('B6 senzor 1: čas vpravo > čas vlevo', a0.pctRight > a0.pctLeft,
+        a0.pctLeft.toFixed(1) + ' % / ' + a0.pctRight.toFixed(1) + ' %');
+      check('B7 verdikt senzoru 1 = pravá strana', /Prav/.test(a0.side), a0.side);
+      check('B8 senzor 2 je výrazně symetričtější', Math.abs(a1.meanML) < Math.abs(a0.meanML),
+        a1.meanML.toFixed(3) + '° vs ' + a0.meanML.toFixed(3) + '°');
+      check('B9 RMS ≥ průměrná radiální (matematická identita)',
+        a0.rmsTotal >= a0.meanRadius - 1e-9 && a1.rmsTotal >= a1.meanRadius - 1e-9);
+      check('B10 špičková rychlost ≥ střední', a0.peakSpeed >= a0.meanSpeed,
+        a0.peakSpeed.toFixed(2) + ' vs ' + a0.meanSpeed.toFixed(2));
+      check('B11 čas v zóně v rozsahu 0–100 %',
+        a0.timeInPct >= 0 && a0.timeInPct <= 100 && a1.timeInPct >= 0 && a1.timeInPct <= 100);
+      check('B12 plocha elipsy kladná', a0.area95 > 0 && a1.area95 > 0, a0.area95.toFixed(2) + ' deg²');
+      check('B13 agregát = průměr senzorů',
+        Math.abs(st0.aggregated.rmsTotal - (a0.rmsTotal + a1.rmsTotal) / 2) < 1e-9);
+      check('B14 grafy i terč mají platná data',
+        isFinite(a0.rmsML) && isFinite(a0.jerkRms) && isFinite(a0.longestRun));
+      check('B15 export CSV se sestrojí', (function () {
+        try {
+          const s = buildSummary();
+          return s.sensors.length === 2 && Object.keys(s.aggregated).length > 20;
+        } catch (e) { return false; }
+      })());
+    } else {
+      check('B(simulátor dodal data)', false, 'vzorků: ' + totalSamples());
+    }
+  } catch (e) {
+    check('B(execute)', false, String(e && e.stack ? e.stack : e));
+  }
+
+  const failed = results.filter(function (r) { return !r.ok; });
+  const summary = {
+    result: failed.length === 0 ? 'PASS' : 'FAIL',
+    checks: results.length,
+    failed: failed.map(function (r) { return r.name + ' → ' + r.detail; }),
+    samples: totalSamples(),
+    sensors: activeSensors().map(function (s) {
+      return { label: s.label, samples: s.store.n, parseErrors: s.parseErrors };
+    })
+  };
+
+  if (failed.length === 0) {
+    console.log('SELFTEST ' + summary.result + ' – ' + summary.checks + ' kontrol prošle');
+  } else {
+    console.error('SELFTEST ' + summary.result + ' – ' + failed.map(function (r) {
+      return r.name + ' (' + r.detail + ')';
+    }).join(' | '));
+  }
+  console.log('SELFTEST_JSON ' + JSON.stringify(summary));
+
+  dom.statsInfo.textContent = 'SELFTEST ' + summary.result + ' · ' + summary.checks +
+    ' kontrol' + (failed.length ? ' · selhalo: ' + failed.map(function (r) { return r.name; }).join(', ') : '');
+  toast('Selftest: ' + summary.result + ' (' + (summary.checks - failed.length) + '/' +
+    summary.checks + ')', failed.length ? 'err' : 'ok');
+  if (state.recording) { toggleRecording(); }
+  window.__SELFTEST = summary;
+}
+
+/* ==========================================================================
+   ODDÍL 19 — NASTAVENÍ, TEMA, INICIALIZACE
+   ========================================================================== */
+
+function readNumber(input, fallback, lo, hi) {
+  const v = parseFloat(input.value);
+  if (!isFinite(v)) { return fallback; }
+  return clamp(v, lo, hi);
+}
+
+function readConfigInputs() {
+  const c = state.config;
+  c.targetRadius = readNumber(dom.radius, DEFAULTS.targetRadius, 0.5, 30);
+  c.symThreshold = readNumber(dom.symThr, DEFAULTS.symThreshold, 0, 50);
+  c.mlDeadband = readNumber(dom.deadband, DEFAULTS.mlDeadband, 0, 2);
+  c.smoothMs = readNumber(dom.smoothMs, DEFAULTS.smoothMs, 0, 500);
+  c.trailSeconds = readNumber(dom.trailSec, DEFAULTS.trailSeconds, 0, 120);
+  c.chartWindow = readNumber(dom.chartWin, DEFAULTS.chartWindow, 0, 600);
+  c.trailOn = !!dom.trailOn.checked;
+}
+
+const THEMES = ['auto', 'light', 'dark'];
+const THEME_LABEL = { auto: 'Téma: auto', light: 'Téma: světlé', dark: 'Téma: tmavé' };
+
+function applyTheme(theme) {
+  state.theme = theme;
+  document.documentElement.setAttribute('data-theme', theme);
+  dom.btnTheme.textContent = THEME_LABEL[theme] || 'Téma: auto';
+  try { localStorage.setItem('imu-theme', theme); } catch (e) { /* soukromý režim */ }
+  /* barvy karet se počítají z CSS, proto je třeba překreslit */
+  renderSensorCards();
+}
+
+function cycleTheme() {
+  const i = THEMES.indexOf(state.theme);
+  applyTheme(THEMES[(i + 1) % THEMES.length]);
+}
+
+function bindControls() {
+  dom.btnConnect.addEventListener('click', function () { connectSerial(); });
+  dom.btnSim.addEventListener('click', toggleSimulator);
+  dom.btnDisconnect.addEventListener('click', function () { disconnectAll(); });
+  dom.btnClear.addEventListener('click', clearData);
+  dom.btnCalib.addEventListener('click', startZeroCalibration);
+  dom.btnCalibReset.addEventListener('click', resetOffsets);
+  dom.btnRecord.addEventListener('click', toggleRecording);
+  dom.btnRecord.title = 'Navazuje na existující data – pro nový pokus nejprve „Vymazat data“.';
+  dom.btnExpRaw.addEventListener('click', exportRawCsv);
+  dom.btnExpSumCsv.addEventListener('click', exportSummaryCsv);
+  dom.btnExpSumJson.addEventListener('click', exportSummaryJson);
+  dom.btnTheme.addEventListener('click', cycleTheme);
+  dom.btnTest.addEventListener('click', startSelfTest);
+
+  [dom.radius, dom.symThr, dom.deadband, dom.smoothMs, dom.trailSec, dom.chartWin, dom.trailOn]
+    .forEach(function (input) {
+      input.addEventListener('change', function () {
+        readConfigInputs();
+        requestStats(true);
+      });
+    });
+  dom.trailOn.addEventListener('change', function () { readConfigInputs(); });
+
+  if ('serial' in navigator && navigator.serial.addEventListener) {
+    navigator.serial.addEventListener('disconnect', function (ev) {
+      state.sensors.forEach(function (s) {
+        if (s.port && s.port === ev.target) { markDisconnected(s, 'zařízení odpojeno od USB'); }
+      });
+    });
+  }
+
+  window.addEventListener('resize', function () {
+    /* canvas si rozměří sám příští snímek – jen prekreslíme karty kvůli barvám */
+    updateActiveInfo();
+  });
+}
+
+function initApp() {
+  bindDom();
+
+  if (!('serial' in navigator)) {
+    dom.serialSupport.hidden = false;
+  }
+
+  readConfigInputs();
+  renderGroupToggles();
+  renderSensorCards();
+  renderStatsTable();
+  renderLiveBox();
+  renderSymmetry(null);
+
+  bindTargetHover();
+  bindChartHover(dom.chartR, dom.tipR, 'chartR', chartROpts);
+  bindChartHover(dom.chartML, dom.tipML, 'chartML', chartMLOpts);
+  bindControls();
+
+  let saved = null;
+  try { saved = localStorage.getItem('imu-theme'); } catch (e) { /* nelze */ }
+  applyTheme(THEMES.indexOf(saved) >= 0 ? saved : 'auto');
+
+  requestAnimationFrame(frame);
+  setInterval(tick, 250);
+
+  if (location.search.indexOf('selftest') >= 0) {
+    state.selftest = true;
+    setTimeout(startSelfTest, 60);
+  }
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initApp);
+} else {
+  initApp();
+}
+
+
+})();
+</script>
+</body>
+</html>
